@@ -4,9 +4,9 @@ from PySide6.QtCore import Qt
 
 # accent fills buttons (with dark "on" text); ink is the readable shade for lines and text
 LIGHT = dict(bg="#eef0f3", panel="#ffffff", text="#1c2430", dim="#5d6776", border="#d5d9e0", hover="#f0f6d2",
-             accent="#ccff00", on="#1a2100", ink="#566f00", canvas="#dfe3e8")
+             accent="#ccff00", on="#1a2100", ink="#566f00", canvas="#dfe3e8", off="#a9b0ba")
 DARK = dict(bg="#1d2024", panel="#272b30", text="#e7e9ec", dim="#a2abb7", border="#3b4148", hover="#363d22",
-            accent="#ccff00", on="#1a2100", ink="#ccff00", canvas="#15171a")
+            accent="#ccff00", on="#1a2100", ink="#ccff00", canvas="#15171a", off="#5a616b")
 
 
 def palette(c):
@@ -32,10 +32,11 @@ def sheet(c):
     #side {{ border-right:1px solid {border}; }}
     #header QToolButton, #strip QToolButton, QStatusBar QToolButton {{ border:0; border-radius:5px; padding:5px 8px; color:{text}; background:transparent; }}
     #header QToolButton:hover, #strip QToolButton:hover, QStatusBar QToolButton:hover {{ background:{hover}; }}
+    #strip QToolButton::menu-indicator, #header QToolButton::menu-indicator {{ image:none; }}
     #strip QToolButton:checked {{ background:{accent}; color:{on}; }}
-    #header QToolButton#mode {{ padding:6px 14px; font-weight:600; color:{dim}; }}
+    #header QToolButton#mode {{ padding:6px 10px; font-weight:600; color:{dim}; }}
     #header QToolButton#mode:checked {{ color:{ink}; background:{hover}; }}
-    QToolButton:disabled {{ color:{dim}; }}
+    #header QToolButton:disabled, #strip QToolButton:disabled {{ color:{off}; }}
     QToolButton:focus, QPushButton:focus {{ outline:0; border:1px solid {ink}; }}
     QTabWidget::pane {{ border:0; }}
     QTabBar::tab {{ background:transparent; color:{dim}; padding:7px 12px; border:0; border-bottom:2px solid transparent; }}
@@ -64,13 +65,14 @@ def sheet(c):
     """.format(**c)
 
 
-def icon(code, color, on, size=20):
+def icon(code, color, on, size=20, off=None):
     """An icon from the Windows symbol font."""
     fams = QFontDatabase.families()
     f = QFont("Segoe Fluent Icons" if "Segoe Fluent Icons" in fams else "Segoe MDL2 Assets")
     f.setPixelSize(size * 2)
     ic = QIcon()
-    for state, col in ((QIcon.Off, color), (QIcon.On, on)):
+    for mode, state, col in ((QIcon.Normal, QIcon.Off, color), (QIcon.Normal, QIcon.On, on),
+                             (QIcon.Disabled, QIcon.Off, off or color)):
         pm = QPixmap(size * 2, size * 2)
         pm.fill(Qt.transparent)
         qp = QPainter(pm)
@@ -80,5 +82,5 @@ def icon(code, color, on, size=20):
         qp.drawText(pm.rect(), Qt.AlignCenter, chr(code))
         qp.end()
         pm.setDevicePixelRatio(2)
-        ic.addPixmap(pm, QIcon.Normal, state)
+        ic.addPixmap(pm, mode, state)
     return ic

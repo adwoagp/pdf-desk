@@ -23,7 +23,7 @@ def win(app, tmp_path, monkeypatch):
     monkeypatch.setattr(w, "ask", ask)
     w.resize(1200, 900); w.show(); yield w
     for i in range(w.tabs.count()): w.tabs.widget(i).view.cancel_editor(); w.tabs.widget(i).doc._saved = w.tabs.widget(i).doc._state
-    w.close()
+    w.close(); w.deleteLater(); app.sendPostedEvents(None, QEvent.DeferredDelete)
 
 def add(win, pages=3, rot=0, data=None):
     d = PdfDoc(data or build(pages, rot)); t = win.add_doc(d); QTest.qWait(60); return d, t.view
@@ -166,7 +166,7 @@ def test_start_screen_lists_recent_files(win, tmp_path, app):
     os.remove(paths[0]); again = W.MainWindow(win.settings); again.resize(1000, 700); again.show(); QTest.qWait(50)
     assert again.recent.isVisible() and [again.recent.item(i).data(Qt.UserRole) for i in range(again.recent.count())] == [paths[2], paths[1]]
     r = again.recent.visualItemRect(again.recent.item(1)); QTest.mouseClick(again.recent.viewport(), Qt.LeftButton, Qt.NoModifier, r.center())
-    assert again.tabs.count() == 1 and again.doc.path == paths[1]; again.close()
+    assert again.tabs.count() == 1 and again.doc.path == paths[1]; again.close(); again.deleteLater()
 
 def test_recent_thumbnails(win, tmp_path):
     from pdfdesk import recent
@@ -181,3 +181,50 @@ def test_recent_thumbnails(win, tmp_path):
     for p in ten: open(p, "wb").write(build(1))
     win.settings.setValue("recent", ten); win.sync(); QTest.qWait(300); g = win.recent
     assert g.visualItemRect(g.item(4)).top() == g.visualItemRect(g.item(0)).top() and g.verticalScrollBar().maximum() == 0
+
+def test_cut_and_paste_between_documents(win):
+    a, va = add(win, 3); ta = win.tab; b, vb = add(win, 1); assert not win.b_paste.isEnabled()
+    win.tabs.setCurrentWidget(ta); ta.thumbs.clearSelection(); ta.thumbs.item(1).setSelected(True); ta.thumbs.item(2).setSelected(True)
+    QTest.keyClick(ta.thumbs, Qt.Key_X, Qt.ControlModifier); assert len(a) == 1
+    win.tabs.setCurrentIndex(1); assert win.b_paste.isEnabled(); win.paste_pages(); assert len(b) == 3 and "Page 3" in b.page(2).get_text()
+    a.undo(); assert len(a) == 3; win.tabs.setCurrentIndex(0); win.select_pages(0, 1); win.cut_pages(); assert "at least one" in win.errors[0] and len(win.page_clip) == 2
+
+def test_split_modes(win, tmp_path, monkeypatch):
+    d, v = add(win, 5); monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a: str(tmp_path)); reply = {}
+    monkeypatch.setattr(W.FormDialog, "ask", classmethod(lambda c, *a, **k: {**{f[0]: f[2] for f in a[2]}, **reply}))
+    reply.update(mode="Page ranges", ranges="1-2, 5"); win.split(); assert sorted(os.listdir(tmp_path)) == ["Untitled - page 5.pdf", "Untitled - pages 1-2.pdf"]
+    reply.update(mode="Chapters of the outline"); win.split(); assert len(os.listdir(tmp_path)) == 7 and not win.errors
+
+def test_file_tab(win, tmp_path, monkeypatch):
+    assert win.modes["File"].isChecked() and not win.b_save.isEnabled(); d, v = add(win); assert win.modes["View"].isChecked()
+    d.path = str(tmp_path / "a.pdf"); d.rotate([0], 90); monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "copy.pdf"), ""))
+    win.save_copy(); assert d.dirty and len(PdfDoc.open(str(tmp_path / "copy.pdf"))) == 3 and d.path.endswith("a.pdf")
+    e, _ = add(win); e.path = str(tmp_path / "b.pdf"); e.rotate([0], 90); win.save_all(); assert not d.dirty and not e.dirty
+    win.remember(d.path); m = win.b_recent.menu(); win._fill_recent(m); assert m.actions()[0].text() == "a.pdf"; win.close_all(); assert win.tabs.count() == 0
+
+def test_more_page_tools(win, tmp_path, monkeypatch):
+    d, v = add(win); f = tmp_path / "o.pdf"; f.write_bytes(build(1)); monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a: (str(f), ""))
+    win.reverse(); win.replace_page(); win.answers = ["Last to first"]; win.interleave(); assert len(d) == 4; win.halve(); assert len(d) == 5
+    win.sheets(2); assert win.tabs.count() == 2 and "2 per sheet" in win.tabs.tabText(1); monkeypatch.setattr(QInputDialog, "getText", lambda *a: ("Mark", True)); win.tab.add_bookmark(); assert win.doc.toc()[0][1] == "Mark" and not win.errors
+
+def test_text_and_excel(win, tmp_path, monkeypatch):
+    p = tmp_path / "n.txt"; p.write_text("hello text"); win.open(str(p)); assert "hello" in win.doc.page(0).get_text() and win.tabs.tabText(0).endswith("n.pdf")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a: (str(tmp_path / "x.xlsx"), "")); win.answers = ["Close"]; win.to_excel(); assert (tmp_path / "x.xlsx").exists() and not win.errors
+    u = PdfDoc(build(1)); u.protect("", "own", 4); add(win, data=u.output()); win.to_excel(); win.to_word(); win.copy_pages(); assert len(win.errors) == 3
+
+def test_conversion_progress_and_cancel(win):
+    from PySide6.QtCore import QTimer; from PySide6.QtWidgets import QProgressDialog
+    class J:
+        n = 0; cancelled = False
+        def poll(self): self.n += 1; return "done" if self.n == 3 else None
+        def cancel(self): self.cancelled = True
+    j = J(); assert win.run_job(j, "x") == "done" and not j.cancelled
+    k = J(); k.n = 10; QTimer.singleShot(250, lambda: win.findChildren(QProgressDialog)[-1].cancel()); assert win.run_job(k, "x") is None and k.cancelled
+
+def test_strip_fits_narrow_window(win):
+    add(win)
+    for m in win.MODES:
+        win.set_mode(m); win.resize(700, 600); QTest.qWait(20); assert win.width() <= 950, m
+        page = win.strip.currentWidget(); last = max(b.geometry().right() for b in page.findChildren(W.QToolButton)); assert last <= win.width(), m
+        assert all(b.toolTip() for b in page.findChildren(W.QToolButton))
+        win.resize(1600, 800); QTest.qWait(20); assert page.findChildren(W.QToolButton)[0].toolButtonStyle() == Qt.ToolButtonTextUnderIcon

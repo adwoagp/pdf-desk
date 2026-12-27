@@ -81,6 +81,22 @@ def _add(p, d, k):
     return mu.Point(p[0] + d[0] * k, p[1] + d[1] * k)
 
 
+def parse_ranges(text, count):
+    """'1-3, 5, 8-' -> [[0, 1, 2], [4], [7, ...]]"""
+    out = []
+    for part in text.replace(";", ",").split(","):
+        a, dash, b = (x.strip() for x in part.partition("-"))
+        try:
+            lo = int(a) if a else 1
+            hi = (int(b) if b else count) if dash else lo
+        except ValueError:
+            lo = hi = 0
+        if not part.strip() or not 1 <= lo <= hi <= count:
+            raise PdfError(f"“{part.strip()}” is not a page range. Use pages from 1 to {count}, for example 1-3, 5.")
+        out.append(list(range(lo - 1, hi)))
+    return out
+
+
 def unique_path(path):
     stem, ext = os.path.splitext(path)
     n = 2
@@ -109,6 +125,7 @@ def write_atomic(path, data):
 class PdfDoc:
     def __init__(self, data=None, path=None, password=""):
         self.path = path
+        self.title = None  # suggested file name while there is no path
         self._undo, self._redo = [], []
         self._state = self._saved = self._counter = 0
         self._fonts_added = False
@@ -137,6 +154,29 @@ class PdfDoc:
             doc._saved = -1
             return doc
         return cls(data, path, password)
+
+    @classmethod
+    def from_text(cls, text, title=None):
+        """A4 pages with the text in a fixed-width font."""
+        path = fonts.path_for("Consolas")
+        font, size, margin, leading = fonts.load(path), 10, 56, 13
+        doc = cls()
+        page = doc.doc[0]
+        y, width = margin, page.rect.width - 2 * margin
+        for line in doc._wrap(text.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4), font, size, width):
+            while line or line == "":
+                n = len(line)
+                while font.text_length(line[:n], size) > width:  # a single word longer than the line
+                    n -= max(1, n // 20)
+                if y + leading > page.rect.height - margin:
+                    page = doc.doc.new_page()
+                    y = margin
+                y += leading
+                clean = "".join(c if c.isprintable() else " " for c in line[:n])
+                doc._draw(page, mu.Point(margin, y), (1, 0), clean, font, {"fontfile": path}, size, (0, 0, 0), lenient=True)
+                line = line[n:] or None
+        doc.title, doc._saved = title, -1
+        return doc
 
     def _load(self, data, password):
         try:
@@ -170,6 +210,13 @@ class PdfDoc:
             return True
         self.doc.authenticate(self._password)
         return False
+
+    def _require_copy(self):
+        self._require(COPY)
+
+    @staticmethod
+    def matrix(k):
+        return mu.Matrix(k, k)
 
     def _require(self, *perms):
         if not self.allows(*perms):
@@ -368,7 +415,7 @@ class PdfDoc:
             return own[0], {"fontbuffer": own[1]}
         return fonts.load(path), {"fontfile": path}
 
-    def _draw(self, page, pos, direction, text, font, src, size, color, opacity=1):
+    def _draw(self, page, pos, direction, text, font, src, size, color, opacity=1, lenient=False, hidden=None):
         """Draw text from pos along direction; return the end position."""
         text = text.replace("\t", "    ").replace("\u00a0", " ")
         runs = []
@@ -380,7 +427,9 @@ class PdfDoc:
                         f, s = fonts.load(p), {"fontfile": p}
                         break
                 else:
-                    raise PdfError(f"No installed font can show the character “{c}”.")
+                    if not lenient:
+                        raise PdfError(f"No installed font can show the character “{c}”.")
+                    c = "?"
             if runs and runs[-1][1] is f:
                 runs[-1][0] += c
             else:
@@ -391,12 +440,16 @@ class PdfDoc:
                 name = "PD" + hashlib.md5(key.encode()).hexdigest()[:10]
                 xref = page.insert_font(fontname=name, **s)
                 kind, ref = self.doc.xref_get_key(xref, "ToUnicode")
-                if kind == "xref":
+                done = self.doc.__dict__.setdefault("_pd_mapped", set())
+                if kind == "xref" and xref not in done:
+                    done.add(xref)
                     self.doc.update_stream(int(ref.split()[0]), fonts.to_unicode(f))
                 dx, dy = direction
                 morph = None if abs(dy) < 1e-4 and dx > 0 else (pos, mu.Matrix(dx, -dy, dy, dx, 0, 0))
+                if hidden:  # invisible text, stretched to the width of the word on the scan
+                    morph = (pos, mu.Matrix(hidden, 0, 0, 1, 0, 0) * mu.Matrix(dx, -dy, dy, dx, 0, 0))
                 page.insert_text(pos, run, fontname=name, fontsize=size, color=color, morph=morph,
-                                 fill_opacity=opacity, stroke_opacity=opacity)
+                                 render_mode=3 if hidden else 0, fill_opacity=opacity, stroke_opacity=opacity)
                 self._fonts_added = True
             pos = _add(pos, direction, f.text_length(run, size))
         return pos
@@ -543,6 +596,24 @@ class PdfDoc:
         for i, line in enumerate(text.split("\n")):
             pos = _add(point, normal, style.size * (0.95 + 1.2 * i))
             self._draw(page, pos, d, line, font, {"fontfile": path}, style.size, style.color, opacity)
+
+    def pages_without_text(self):
+        return [p for p in range(len(self)) if not self.doc[p].get_text().strip()]
+
+    def add_ocr(self, found):
+        """found: {page: [(rect as seen, text)]}. Adds invisible, searchable text."""
+        path = fonts.path_for("Arial")
+        font = fonts.load(path)
+        with self.op("Recognise text", set(found)):
+            for p, words in found.items():
+                page = self.doc[p]
+                m = page.derotation_matrix
+                for (x0, y0, x1, y1), text in words:
+                    size = max((y1 - y0) * 0.95, 1)
+                    natural = font.text_length(text, size)
+                    if natural > 0:
+                        self._draw(page, mu.Point(x0, y1 - (y1 - y0) * 0.12) * m, (m.a, m.b), text, font, {"fontfile": path},
+                                   size, (0, 0, 0), lenient=True, hidden=(x1 - x0) / natural)
 
     # ---- images ----------------------------------------------------------
     def _placements(self, page):
@@ -773,12 +844,111 @@ class PdfDoc:
             new.insert_pdf(self.doc, from_page=p, to_page=p)
         return PdfDoc(new.tobytes(garbage=3, deflate=True))
 
+    def replace_page(self, pno, other):
+        other._require(COPY)
+        with self.op("Replace page", None, self._PAGES) as doc:
+            doc.insert_pdf(other.doc, start_at=pno + 1 if pno + 1 < len(self) else -1)
+            doc.delete_page(pno)
+
+    def reverse(self):
+        with self.op("Reverse order", None, self._PAGES) as doc:
+            doc.select(list(range(len(self)))[::-1])
+
+    def interleave(self, other, backwards=False):
+        """Mix in the pages of another file one by one, as when front and back were scanned separately."""
+        other._require(COPY)
+        n = len(self)
+        with self.op("Mix pages", None, self._PAGES) as doc:
+            doc.insert_pdf(other.doc)
+            a, b = list(range(n)), list(range(n, len(self)))
+            b = b[::-1] if backwards else b
+            order = [p for i in range(max(len(a), len(b))) for p in (a[i:i + 1] + b[i:i + 1])]
+            doc.select(order)
+
+    def halve(self, pages):
+        """Split pages down the middle, as seen: left half first."""
+        with self.op("Split pages in half", None, self._PAGES) as doc:
+            for p in sorted(pages, reverse=True):
+                doc.fullcopy_page(p, p + 1 if p + 1 < doc.page_count else -1)
+                for q, left in ((p, True), (p + 1, False)):
+                    page = doc[q]
+                    w, h, box = page.rect.width, page.rect.height, page.cropbox
+                    r = mu.Rect(0 if left else w / 2, 0, w / 2 if left else w, h) * page.derotation_matrix
+                    page.set_cropbox((r + (box.x0, box.y0, box.x0, box.y0)) & box)
+
+    def _flat_copy(self):
+        self._require(COPY)
+        src = mu.open(stream=self.extract(range(len(self))).output(), filetype="pdf")
+        src.bake()
+        for page in src:
+            if page.rotation:
+                page.remove_rotation()
+        return mu.open(stream=src.tobytes(), filetype="pdf")
+
+    def sheets(self, per):
+        """A new document on A4 with `per` pages (1, 2 or 4) on each sheet. Comments become part of the page."""
+        src, out = self._flat_copy(), mu.open()
+        short, long = 595, 842
+        cols, rows = {1: (1, 1), 2: (2, 1), 4: (2, 2)}[per]
+        for i in range(0, len(src), per):
+            first = src[i].rect
+            wide = first.width > first.height
+            w, h = (long, short) if wide != (per == 2) else (short, long)
+            c, r = (rows, cols) if per == 2 and wide else (cols, rows)
+            page = out.new_page(width=w, height=h)
+            gap = 0 if per == 1 else 12
+            cw, ch = (w - gap * (c + 1)) / c, (h - gap * (r + 1)) / r
+            for k in range(min(per, len(src) - i)):
+                x, y = gap + (k % c) * (cw + gap), gap + (k // c) * (ch + gap)
+                if src[i + k].get_contents():
+                    page.show_pdf_page(mu.Rect(x, y, x + cw, y + ch), src, i + k)
+        doc = PdfDoc(out.tobytes(garbage=3, deflate=True))
+        doc._saved = -1
+        return doc
+
+    # ---- outline ---------------------------------------------------------
+    def add_bookmark(self, title, pno):
+        toc = self.doc.get_toc(simple=False)
+        at = next((i for i, t in enumerate(toc) if t[0] == 1 and t[2] > pno + 1), len(toc))
+        with self.op("Add bookmark", None) as doc:
+            doc.set_toc(toc[:at] + [[1, title, pno + 1]] + toc[at:], collapse=0)
+
+    def rename_bookmark(self, index, title):
+        toc = self.doc.get_toc(simple=False)
+        toc[index][1] = title
+        with self.op("Rename bookmark", None) as doc:
+            doc.set_toc(toc, collapse=0)
+
+    def delete_bookmark(self, index):
+        """Deletes the bookmark and those under it."""
+        toc = self.doc.get_toc(simple=False)
+        end = next((i for i in range(index + 1, len(toc)) if toc[i][0] <= toc[index][0]), len(toc))
+        with self.op("Delete bookmark", None) as doc:
+            doc.set_toc(toc[:index] + toc[end:], collapse=0)
+
+    def chapters(self):
+        """[(title, pages)] from the top level of the outline."""
+        starts = sorted({(t[2] - 1, t[1]) for t in self.doc.get_toc() if t[0] == 1 and t[2] > 0})
+        starts = [s for i, s in enumerate(starts) if i == 0 or s[0] != starts[i - 1][0]]
+        if not starts:
+            raise PdfError("This PDF has no outline to split by.")
+        if starts[0][0] > 0:
+            starts.insert(0, (0, "Start"))
+        ends = [s[0] for s in starts[1:]] + [len(self)]
+        return [(title, list(range(p, e))) for (p, title), e in zip(starts, ends)]
+
     def split(self, every, folder, stem):
+        return self.split_groups([(f"{i // every + 1:03d}", range(i, min(i + every, len(self))))
+                                  for i in range(0, len(self), every)], folder, stem)
+
+    def split_groups(self, groups, folder, stem):
+        """groups: [(name, pages)], one file each."""
         self._require(COPY)
         out = []
-        for i in range(0, len(self), every):
-            part = self.extract(range(i, min(i + every, len(self))))
-            path = unique_path(os.path.join(folder, f"{stem} - {i // every + 1:03d}.pdf"))
+        for name, pages in groups:
+            part = self.extract(pages)
+            name = "".join(" " if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name).strip(" .")[:80]
+            path = unique_path(os.path.join(folder, f"{stem} - {name}.pdf"))
             write_atomic(path, part.output())
             out.append(path)
         return out
@@ -897,6 +1067,32 @@ class PdfDoc:
             path = unique_path(os.path.join(folder, f"{stem} - {p + 1:03d}.{fmt}"))
             write_atomic(path, self.doc[p].get_pixmap(dpi=dpi).tobytes("jpeg" if fmt == "jpg" else fmt))
             out.append(path)
+        return out
+
+    def extract_pictures(self, folder, stem, smallest=32):
+        """Save every embedded picture once, in its original format where possible."""
+        self._require(COPY)
+        out, seen = [], set()
+        for page in self.doc:
+            for xref, mask, w, h, *_ in page.get_images(full=True):
+                if xref in seen or w < smallest or h < smallest:
+                    continue
+                seen.add(xref)
+                img = self.doc.extract_image(xref)
+                data, ext = img.get("image"), img.get("ext", "png")
+                if mask or not data or ext not in ("png", "jpeg", "jpg", "tiff", "bmp", "gif"):
+                    pm = mu.Pixmap(self.doc, xref)
+                    if pm.colorspace is None or pm.colorspace.n > 3:
+                        pm = mu.Pixmap(mu.csRGB, pm)
+                    if mask and not pm.alpha:
+                        try:
+                            pm = mu.Pixmap(pm, mu.Pixmap(self.doc, mask))
+                        except _ERRORS:  # a mask of another size: keep the picture without it
+                            pass
+                    data, ext = pm.tobytes("png"), "png"
+                path = unique_path(os.path.join(folder, f"{stem} - picture {len(out) + 1:03d}.{'jpg' if ext == 'jpeg' else ext}"))
+                write_atomic(path, data)
+                out.append(path)
         return out
 
     def set_metadata(self, values):

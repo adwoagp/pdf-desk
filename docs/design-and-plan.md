@@ -11,7 +11,7 @@ Acrobat-style jobs offline. Approved 2026-12-27.
 - Protect/output: passwords, permanent redaction, watermark, page numbers, compress, export images/text
 - Safety: undo/redo for every change; the file on disk changes only on Save (atomic replace)
 
-**Not in version 1:** OCR, certificate signatures, Word-style reflow across a document.
+**Not in version 1:** certificate signatures, Word-style reflow across a document.
 
 ## Approaches
 1. **Python + Qt + MuPDF (chosen):** strongest free PDF editing; roughly 100-200 MB. AGPL, fine for personal use.
@@ -26,6 +26,8 @@ Acrobat-style jobs offline. Approved 2026-12-27.
 | `pdfdesk/fonts.py` | Finds Windows fonts that match a PDF font. |
 | `pdfdesk/view.py` | Page canvas: rendering, tools, inline editors. |
 | `pdfdesk/window.py` | Main window, tool tabs, side panels, dialogs. |
+| `pdfdesk/convert.py` | Jobs that run Office, LibreOffice or Windows OCR outside the app. |
+| `pdfdesk/sheets.py` | Table detection, CSV and a small .xlsx writer. |
 | `pdfdesk/recent.py` | Start screen thumbnails of recent files. |
 | `pdfdesk/single.py` | One window per user: later launches send their files to it. |
 | `installer/` | Per-user installer and uninstaller (C#). |

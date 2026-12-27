@@ -19,6 +19,17 @@ def selftest(out):
     e = PdfDoc(d.output(), password="b")
     text = e.page(0).get_text()
     ok = "Edited" not in text and "DRAFT" in text and "\u20ac" in text and e.encrypted
+    from pdfdesk import convert
+    rtf = out + ".rtf"
+    with open(rtf, "w") as f:
+        f.write(r"{\rtf1 From Word}")
+    if convert.has("Word"):
+        ok = ok and "From Word" in convert.wait(convert.to_pdf(rtf)).page(0).get_text()
+    langs = convert.ocr_languages()
+    if langs:
+        words = convert.wait(convert.ocr(e, [0], langs[0][0]))[0]
+        ok = ok and any("APPROVED" in w.upper() for _, w in words)
+    os.remove(rtf)
     with open(out, "w") as f:
         f.write("ok" if ok else "failed: " + ascii(text))
 

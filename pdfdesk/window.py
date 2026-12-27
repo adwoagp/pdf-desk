@@ -3,7 +3,7 @@ import functools
 import os
 
 import pymupdf as mu
-from PySide6.QtCore import QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEventLoop, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPageLayout, QPainter, QPixmap
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox,
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDial
                                QSpinBox, QSplitter, QStackedWidget, QStatusBar, QTabWidget, QToolButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import engine, fonts, theme
+from . import convert, engine, fonts, theme
 from .dialogs import FormDialog, MergeDialog, SignatureDialog
 from .engine import NeedPassword, PdfDoc, PdfError, Style
 from .recent import RecentFiles
@@ -21,7 +21,15 @@ from .view import MARKUPS, SHAPES, PageView, to_image
 APP = "PDF Desk"
 PDF = "PDF files (*.pdf)"
 IMAGES = "Images (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)"
-OPENABLE = f"PDFs and images (*.pdf {IMAGES[8:-1]});;{PDF};;{IMAGES}"
+
+
+def _pattern(label, types):
+    return f"{label} ({' '.join('*' + t for t in types)})"
+
+
+OPENABLE = ";;".join([_pattern("PDF, Office, images and text", convert.ALL_TYPES), PDF, _pattern("Word and web pages", convert.WORD),
+                      _pattern("Excel and CSV", convert.EXCEL), _pattern("PowerPoint", convert.SLIDES), IMAGES,
+                      _pattern("Text", convert.TEXT)])
 
 
 def guard(f):
@@ -45,6 +53,7 @@ class busy:
 
 class Thumbs(QListWidget):
     moved = Signal(list, int)
+    command = Signal(str)
 
     def __init__(self, doc):
         super().__init__()
@@ -103,6 +112,19 @@ class Thumbs(QListWidget):
         super().resizeEvent(e)
         self.timer.start()
 
+    def keyPressEvent(self, e):
+        for key, name in ((QKeySequence.Cut, "cut"), (QKeySequence.Copy, "copy"), (QKeySequence.Paste, "paste"), (QKeySequence.Delete, "delete")):
+            if e.matches(key):
+                return self.command.emit(name)
+        super().keyPressEvent(e)
+
+    def event(self, e):
+        # Claim these keys, so they act on pages while the thumbnails have the focus.
+        if e.type() == e.Type.ShortcutOverride and any(e.matches(k) for k in (QKeySequence.Cut, QKeySequence.Copy, QKeySequence.Paste)):
+            e.accept()
+            return True
+        return super().event(e)
+
     def selected(self):
         return sorted(self.row(i) for i in self.selectedItems())
 
@@ -159,6 +181,10 @@ class DocTab(QSplitter):
         self.find.returnPressed.connect(self.next_hit)
         self.thumbs.itemClicked.connect(lambda it: self.view.goto(self.thumbs.row(it)))
         self.thumbs.moved.connect(self.move_pages)
+        self.thumbs.command.connect(lambda c: {"cut": window.cut_pages, "copy": window.copy_pages, "paste": window.paste_pages,
+                                               "delete": window.delete_pages}[c]())
+        self.outline.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.outline.customContextMenuRequested.connect(self.outline_menu)
         self.thumbs.setContextMenuPolicy(Qt.CustomContextMenu)
         self.thumbs.customContextMenuRequested.connect(self.page_menu)
         self.view.pageChanged.connect(self._sync_thumb)
@@ -181,15 +207,16 @@ class DocTab(QSplitter):
     def load_outline(self):
         self.outline.clear()
         parents = [self.outline.invisibleRootItem()]
-        for level, title, page, *_ in self.doc.toc():
+        for n, (level, title, page, *_) in enumerate(self.doc.toc()):
             it = QTreeWidgetItem([title.strip() or "Untitled"])
             it.setData(0, Qt.UserRole, max(page - 1, 0))
+            it.setData(0, Qt.UserRole + 1, n)
             parents = parents[:level]
             parents[-1].addChild(it)
             parents.append(it)
         self.outline.expandToDepth(0)
         if not self.outline.topLevelItemCount():
-            it = QTreeWidgetItem(["This PDF has no outline"])
+            it = QTreeWidgetItem(["No outline. Right-click to add a bookmark."])
             it.setDisabled(True)
             self.outline.addTopLevelItem(it)
 
@@ -204,9 +231,30 @@ class DocTab(QSplitter):
     def target_pages(self):
         return self.thumbs.selected() or [self.view.current]
 
+    def outline_menu(self, pos):
+        it = self.outline.itemAt(pos)
+        n = it.data(0, Qt.UserRole + 1) if it else None
+        m = QMenu(self)
+        m.addAction(f"Add bookmark for page {self.view.current + 1}…", self.add_bookmark)
+        if n is not None:
+            m.addAction("Rename…", lambda: self.rename_bookmark(n, it.text(0)))
+            m.addAction("Delete", lambda: self.view._try(self.doc.delete_bookmark, n))
+        m.exec(self.outline.mapToGlobal(pos))
+
+    def add_bookmark(self):
+        title, ok = QInputDialog.getText(self, "Add bookmark", f"Name for page {self.view.current + 1}:")
+        if ok and title.strip():
+            self.view._try(self.doc.add_bookmark, title.strip(), self.view.current)
+            self.side.setCurrentIndex(1)
+
+    def rename_bookmark(self, n, old):
+        title, ok = QInputDialog.getText(self, "Rename bookmark", "Name:", QLineEdit.Normal, old)
+        if ok and title.strip():
+            self.view._try(self.doc.rename_bookmark, n, title.strip())
+
     def page_menu(self, pos):
         m, w = QMenu(self), self.window_
-        for label, f in (("Rotate right", w.rotate_right), ("Rotate left", w.rotate_left), ("Duplicate", w.duplicate),
+        for label, f in (("Cut", w.cut_pages), ("Copy", w.copy_pages), ("Paste after", w.paste_pages), (None, None), ("Rotate right", w.rotate_right), ("Rotate left", w.rotate_left), ("Duplicate", w.duplicate),
                          ("Extract to new PDF", w.extract), ("Insert blank page after", w.insert_blank),
                          ("Insert file after…", w.insert_file), (None, None), ("Delete", w.delete_pages)):
             m.addAction(label, f) if label else m.addSeparator()
@@ -264,7 +312,7 @@ class DocTab(QSplitter):
 
 
 class MainWindow(QMainWindow):
-    MODES = ("View", "Edit", "Comment", "Pages", "Protect")
+    MODES = ("File", "View", "Edit", "Comment", "Pages", "Convert", "Protect")
 
     def __init__(self, settings=None):
         super().__init__()
@@ -276,12 +324,13 @@ class MainWindow(QMainWindow):
         self.dark = self.settings.value("dark", "false") == "true"
         self.icons, self.tools, self.doc_widgets = [], {}, []
         self.incoming = []
+        self.page_clip = None  # a PdfDoc holding cut or copied pages, shared by all tabs
         self.incoming_timer = QTimer(self, interval=100, timeout=self._open_incoming)
         self._build()
         self.apply_theme()
         if g := self.settings.value("geometry"):
             self.restoreGeometry(g)
-        self.set_mode("View")
+        self.set_mode("File")
         self.sync()
 
     # ---- construction ----------------------------------------------------
@@ -325,7 +374,7 @@ class MainWindow(QMainWindow):
                   B(0xE792, "Save as", self.save_as, "Ctrl+Shift+S", under=False),
                   B(0xE749, "Print", self.print_, "Ctrl+P", under=False), self.b_undo, self.b_redo):
             h.addWidget(b)
-        h.addSpacing(16)
+        h.addSpacing(8)
         self.modes, group = {}, QButtonGroup(self)
         for m in self.MODES:
             b = QToolButton(objectName="mode", text=m, checkable=True)
@@ -342,7 +391,30 @@ class MainWindow(QMainWindow):
 
         self.b_invert = B(0xE708, "Dark pages", lambda: self.view.set_invert(self.b_invert.isChecked()), checkable=True,
                           tip="Show pages with inverted colours. The file is not changed.")
+        self.b_recent = B(0xE81C, "Recent", needs_doc=False)
+        self.b_recent.setPopupMode(QToolButton.InstantPopup)
+        recent = QMenu(self)
+        recent.aboutToShow.connect(lambda: self._fill_recent(recent))
+        self.b_recent.setMenu(recent)
+        self.b_more = B(0xE712, "More")
+        self.b_more.setPopupMode(QToolButton.InstantPopup)
+        more = QMenu(self)
+        for label, f in (("Select all pages", lambda: self.select_pages(0, 1)), ("Select odd pages", lambda: self.select_pages(0, 2)),
+                         ("Select even pages", lambda: self.select_pages(1, 2)), (None, None),
+                         ("Reverse page order", self.reverse), ("Replace page with file…", self.replace_page),
+                         ("Mix in pages of another file…", self.interleave), ("Split pages in half", self.halve), (None, None),
+                         ("Fit pages to A4", lambda: self.sheets(1)), ("2 pages per sheet", lambda: self.sheets(2)),
+                         ("4 pages per sheet", lambda: self.sheets(4)), (None, None), ("Add bookmark…", lambda: self.tab.add_bookmark())):
+            more.addAction(label, f) if label else more.addSeparator()
+        self.b_more.setMenu(more)
+        self.b_paste = B(0xE77F, "Paste", self.paste_pages, tip="Insert the cut or copied pages after the selected page, also in another PDF")
         strips = {
+            "File": [B(0xE8A5, "New", self.new, "Ctrl+N", needs_doc=False), B(0xE8E5, "Open", self.open_dialog, needs_doc=False,
+                       tip="Open PDFs. Office files, images and text are converted. (Ctrl+O)"), self.b_recent, None,
+                     B(0xE74E, "Save", self.save, tip="Save (Ctrl+S)"), B(0xE792, "Save as", self.save_as, tip="Save as (Ctrl+Shift+S)"),
+                     B(0xE8C8, "Save a copy", self.save_copy, tip="Save a copy and keep working on this file"), B(0xEA35, "Save all", self.save_all), None,
+                     B(0xE749, "Print", self.print_, tip="Print (Ctrl+P)"), B(0xE946, "Properties", self.properties), None,
+                     B(0xE8BB, "Close", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W"), B(0xE711, "Close all", self.close_all)],
             "View": [T("select", 0xE8B0, "Select", "Select text, comments and form fields"), T("hand", 0xE7C2, "Pan"), None,
                      B(0xE71F, "Zoom out", lambda: self.zoom(1 / 1.2), "Ctrl+-"),
                      B(0xE8A3, "Zoom in", lambda: self.zoom(1.2), "Ctrl++"),
@@ -361,18 +433,25 @@ class MainWindow(QMainWindow):
                         T("rectangle", 0xE739, "Rectangle"), T("ellipse", 0xEA3A, "Ellipse"),
                         T("line", 0xE738, "Line"), T("arrow", 0xE72A, "Arrow"), None,
                         T("stamp", 0xEB95, "Stamp"), B(0xE8AC, "Sign", self.sign, tip="Draw or choose a signature")],
-            "Pages": [B(0xE7A7, "Rotate left", self.rotate_left), B(0xE7A6, "Rotate right", self.rotate_right),
-                      B(0xE74D, "Delete", self.delete_pages, tip="Delete the selected pages"), None,
+            "Pages": [B(0xE8C6, "Cut", self.cut_pages, tip="Cut the selected pages"), B(0xE8C8, "Copy", self.copy_pages, tip="Copy the selected pages"),
+                      self.b_paste, B(0xE74D, "Delete", self.delete_pages, tip="Delete the selected pages"), None,
+                      B(0xE7A7, "Rotate left", self.rotate_left), B(0xE7A6, "Rotate right", self.rotate_right), None,
                       B(0xE710, "Blank page", self.insert_blank), B(0xE8B5, "Insert file", self.insert_file),
-                      B(0xE8C8, "Duplicate", self.duplicate), B(0xE8DE, "Extract", self.extract, tip="Copy the selected pages to a new PDF"), None,
+                      B(0xF413, "Duplicate", self.duplicate), B(0xE8DE, "Extract", self.extract, tip="Copy the selected pages to a new PDF"), None,
                       T("crop", 0xE7A8, "Crop", "Drag the area to keep"), B(0xE777, "Reset crop", self.uncrop), None,
-                      B(0xE8F4, "Merge", self.merge, needs_doc=False), B(0xE8C6, "Split", self.split)],
+                      B(0xE8F4, "Merge", self.merge, needs_doc=False), B(0xE8A9, "Split", self.split), None, self.b_more],
+            "Convert": [B(0xE8A5, "From Word", lambda: self.create(convert.WORD), needs_doc=False), B(0xE80A, "From Excel", lambda: self.create(convert.EXCEL), needs_doc=False),
+                        B(0xE7F4, "From PowerPoint", lambda: self.create(convert.SLIDES), needs_doc=False), B(0xE8B9, "From images", lambda: self.create(engine.IMAGE_TYPES), needs_doc=False),
+                        B(0xE8D2, "From text", lambda: self.create(convert.TEXT), needs_doc=False), None,
+                        B(0xE8A5, "To Word", self.to_word, tip="Editable Word document"), B(0xE80A, "To Excel", self.to_excel, tip="Tables to an Excel workbook"),
+                        B(0xE7F4, "To PowerPoint", self.to_slides, tip="Each page becomes a slide picture"), B(0xE8B9, "To images", self.export_images),
+                        B(0xE8D2, "To text", self.export_text), None,
+                        B(0xE722, "Get pictures", self.extract_pictures, tip="Save the pictures inside this PDF"),
+                        B(0xE8FE, "Recognise text", self.recognise, tip="Make scans searchable (OCR)"), B(0xE73F, "Reduce size", self.compress)],
             "Protect": [T("redact", 0xE7C1, "Mark", "Drag over anything to mark it for permanent removal"),
                         B(0xE74D, "Apply redactions", self.apply_redactions), None,
                         B(0xE72E, "Password", self.protect), B(0xE785, "Unlock", self.unprotect, tip="Remove the password or lift restrictions"), None,
-                        B(0xE894, "Remove hidden info", self.scrub, tip="Remove metadata, attachments, scripts and hidden text"), None,
-                        B(0xE73F, "Reduce size", self.compress), B(0xE8B9, "Export images", self.export_images),
-                        B(0xE8A5, "Export text", self.export_text)],
+                        B(0xE894, "Remove hidden info", self.scrub, tip="Remove metadata, attachments, scripts and hidden text")],
         }
         self.strip = QStackedWidget(objectName="strip")
         for m in self.MODES:
@@ -385,6 +464,7 @@ class MainWindow(QMainWindow):
             lay.addStretch()
             self.strip.addWidget(w)
         self.strip.setFixedHeight(62)
+        self.strip.setMinimumWidth(1)  # a narrow window shows icons only, see _fit_strip
 
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
@@ -457,8 +537,7 @@ class MainWindow(QMainWindow):
                          ("Document properties…", self.properties), ("Clear recent files", self.clear_recent)):
             menu.addAction(label, f) if label else menu.addSeparator()
         self.b_menu.setMenu(menu)
-        for key, f in (("Ctrl+W", lambda: self.view and self.close_tab(self.tabs.currentIndex())), ("Ctrl+N", self.new),
-                       ("F3", lambda: self.tab and self.tab.next_hit()), ("Ctrl+Shift+Z", self.redo),
+        for key, f in (("F3", lambda: self.tab and self.tab.next_hit()), ("Ctrl+Shift+Z", self.redo),
                        ("Ctrl+=", lambda: self.view and self.zoom(1.2))):
             a = QAction(self)
             a.setShortcut(QKeySequence(key))
@@ -603,7 +682,7 @@ class MainWindow(QMainWindow):
         app.setPalette(theme.palette(c))
         app.setStyleSheet(theme.sheet(c))
         for b, code in self.icons:
-            b.setIcon(theme.icon(code, c["text"], c["on"]))
+            b.setIcon(theme.icon(code, c["text"], c["on"], off=c["off"]))
         for i in range(self.tabs.count()):
             self._theme_view(self.tabs.widget(i).view)
 
@@ -619,10 +698,28 @@ class MainWindow(QMainWindow):
     def set_mode(self, m):
         self.modes[m].setChecked(True)
         self.strip.setCurrentIndex(self.MODES.index(m))
+        self._fit_strip()
         if self.view:
             self.view.set_tool("select")
             if m == "Pages":
                 self.tab.side.setCurrentIndex(0)
+
+    def _fit_strip(self):
+        """Drop the button labels when the tool strip is wider than the window. Tooltips keep the names."""
+        page = self.strip.currentWidget()
+        if page is None:
+            return
+        buttons = page.findChildren(QToolButton)
+        for style in (Qt.ToolButtonTextUnderIcon, Qt.ToolButtonIconOnly):
+            for b in buttons:
+                b.setToolButtonStyle(style)
+            page.layout().invalidate()
+            if page.layout().sizeHint().width() <= self.width():
+                return
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_strip()
 
     def pick_tool(self, name):
         if self.view:
@@ -643,6 +740,7 @@ class MainWindow(QMainWindow):
             self._tool_changed("")
             return
         self.b_save.setEnabled(d.dirty or not d.path)
+        self.b_paste.setEnabled(self.page_clip is not None)
         for b, name, word in ((self.b_undo, d.undo_name, "Undo"), (self.b_redo, d.redo_name, "Redo")):
             b.setEnabled(bool(name))
             b.setToolTip(f"{word} {name.lower()}" if name else word)
@@ -658,7 +756,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def name(d):
-        return os.path.basename(d.path) if d.path else "Untitled.pdf"
+        return os.path.basename(d.path) if d.path else d.title or "Untitled.pdf"
 
     def _tab_changed(self, _):
         self.sync()
@@ -693,6 +791,8 @@ class MainWindow(QMainWindow):
         v.linkClicked.connect(self.open_link)
         doc.listeners.append(self.sync)
         self._theme_view(v)
+        if self.strip.currentIndex() == 0:
+            self.set_mode("View")
         self.tabs.setCurrentIndex(self.tabs.addTab(tab, self.name(doc)))
         self.sync()
         QTimer.singleShot(0, v.apply_fit)
@@ -700,7 +800,16 @@ class MainWindow(QMainWindow):
         return tab
 
     def load(self, path):
-        """Open a file, asking for a password when needed. None if cancelled."""
+        """Open or convert a file, asking for a password when needed. None if cancelled."""
+        ext = os.path.splitext(path)[1].lower()
+        if ext in convert.OFFICE:
+            return self.run_job(convert.to_pdf(path), f"Converting {os.path.basename(path)}…")
+        if ext in convert.TEXT:
+            with busy():
+                try:
+                    return convert.from_text(path)
+                except OSError as e:
+                    raise PdfError(f"Could not open “{os.path.basename(path)}”.") from e
         pw = ""
         note = ""
         while True:
@@ -749,6 +858,48 @@ class MainWindow(QMainWindow):
         for p in QFileDialog.getOpenFileNames(self, "Open", "", OPENABLE)[0]:
             self.open(p)
 
+    def run_job(self, job, text):
+        """Wait for a conversion while the window stays alive. None if cancelled."""
+        dlg = QProgressDialog(text, "Cancel", 0, 0, self)
+        dlg.setWindowTitle(APP)
+        dlg.setWindowModality(Qt.ApplicationModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.show()
+        loop, state = QEventLoop(self), {}
+
+        def step():
+            try:
+                state["result"] = job.poll()
+            except PdfError as e:
+                state["error"] = e
+            if dlg.wasCanceled() or "error" in state or state["result"] is not None:
+                loop.quit()
+        timer = QTimer(self, interval=20, timeout=step)
+        dlg.canceled.connect(loop.quit)
+        timer.start()
+        loop.exec()
+        timer.stop()
+        cancelled = dlg.wasCanceled()
+        dlg.canceled.disconnect()
+        dlg.close()
+        dlg.deleteLater()
+        if "error" in state:
+            raise state["error"]
+        if state.get("result") is None and cancelled:
+            job.cancel()
+        return state.get("result")
+
+    @guard
+    def create(self, types):
+        """Make PDFs from other files. Several images can become one PDF."""
+        paths = QFileDialog.getOpenFileNames(self, "Create PDF from", "", _pattern("Files", types))[0]
+        docs = [d for d in map(self.load, paths) if d]
+        if len(docs) > 1 and self.ask(f"Put these {len(docs)} files into one PDF?", "One PDF", "Separate PDFs") == "One PDF":
+            docs = [PdfDoc.merge(docs)]
+        for d in docs:
+            self.add_doc(d)
+
     def new(self):
         self.add_doc(PdfDoc())
 
@@ -763,6 +914,14 @@ class MainWindow(QMainWindow):
         self.recent.show_files([p for p in self._recent() if os.path.exists(p)])
         self.recent.setVisible(self.recent.count() > 0)
         self.recent_label.setVisible(self.recent.count() > 0)
+
+    def _fill_recent(self, menu):
+        menu.clear()
+        for p in self._recent():
+            if os.path.exists(p):
+                menu.addAction(os.path.basename(p).replace("&", "&&"), lambda p=p: self.open(p)).setToolTip(p)
+        if menu.isEmpty():
+            menu.addAction("No recent files").setEnabled(False)
 
     def clear_recent(self):
         self.settings.remove("recent")
@@ -808,7 +967,7 @@ class MainWindow(QMainWindow):
         try:
             if not self._ready_to_save():
                 return False
-            path = QFileDialog.getSaveFileName(self, "Save as", self.doc.path or "Untitled.pdf", PDF)[0]
+            path = QFileDialog.getSaveFileName(self, "Save as", self.doc.path or self.name(self.doc), PDF)[0]
             if not path:
                 return False
             with busy():
@@ -820,6 +979,32 @@ class MainWindow(QMainWindow):
         self.sync()
         self.done("Saved")
         return True
+
+    @guard
+    def save_copy(self):
+        self.view.commit_editor()
+        base = os.path.splitext(self.doc.path or self.name(self.doc))[0]
+        path = QFileDialog.getSaveFileName(self, "Save a copy", base + " - copy.pdf", PDF)[0]
+        if not path:
+            return
+        if self.doc.path and os.path.normcase(os.path.abspath(path)) == os.path.normcase(self.doc.path):
+            raise PdfError("Choose another name for the copy.")
+        with busy():
+            engine.write_atomic(path, self.doc.output())
+        n = self.doc.pending_redactions()
+        self.done("Copy saved" + (". Marked areas are not redacted in it yet." if n else ""))
+
+    def save_all(self):
+        for i in range(self.tabs.count()):
+            d = self.tabs.widget(i).doc
+            if d.dirty or self.tabs.widget(i).view.editor:
+                self.tabs.setCurrentIndex(i)
+                if not self.save():
+                    return
+
+    def close_all(self):
+        while self.tabs.count() and self.close_tab(self.tabs.currentIndex()):
+            pass
 
     def close_tab(self, i):
         tab = self.tabs.widget(i)
@@ -851,7 +1036,7 @@ class MainWindow(QMainWindow):
 
     def dropEvent(self, e):
         for u in e.mimeData().urls():
-            if u.isLocalFile() and u.toLocalFile().lower().endswith((".pdf",) + engine.IMAGE_TYPES):
+            if u.isLocalFile() and u.toLocalFile().lower().endswith(convert.ALL_TYPES):
                 self.open(u.toLocalFile())
 
     def open_link(self, uri):
@@ -980,6 +1165,70 @@ class MainWindow(QMainWindow):
 
     # ---- page actions ----------------------------------------------------
     @guard
+    def copy_pages(self):
+        pages = self.tab.target_pages()
+        self.page_clip = self.doc.extract(pages)
+        self.sync()
+        self.done(f"Copied {len(pages)} page{'s' * (len(pages) != 1)}")
+
+    @guard
+    def cut_pages(self):
+        pages = self.tab.target_pages()
+        clip = self.doc.extract(pages)
+        self.doc.delete_pages(pages)
+        self.page_clip = clip
+        self.sync()
+        self.done(f"Cut {len(pages)} page{'s' * (len(pages) != 1)}. Choose a place and press Paste.")
+
+    @guard
+    def paste_pages(self):
+        if self.page_clip:
+            at = self.tab.target_pages()[-1] + 1
+            self.doc.insert_file(self.page_clip, at)
+            self.view.goto(at)
+
+    def select_pages(self, start, step):
+        t = self.tab.thumbs
+        self.tab.side.setCurrentIndex(0)
+        t.clearSelection()
+        for i in range(start, t.count(), step):
+            t.item(i).setSelected(True)
+
+    @guard
+    def reverse(self):
+        self.doc.reverse()
+
+    @guard
+    def halve(self):
+        self.doc.halve(self.tab.target_pages())
+
+    @guard
+    def sheets(self, per):
+        with busy():
+            new = self.doc.sheets(per)
+        new.title = f"{os.path.splitext(self.name(self.doc))[0]} - {'A4' if per == 1 else f'{per} per sheet'}.pdf"
+        self.add_doc(new)
+
+    def _other_file(self, title):
+        path = QFileDialog.getOpenFileName(self, title, "", OPENABLE)[0]
+        return self.load(path) if path else None
+
+    @guard
+    def replace_page(self):
+        p = self.tab.target_pages()[0]
+        other = self._other_file(f"Replace page {p + 1} with")
+        if other:
+            self.doc.replace_page(p, other)
+
+    @guard
+    def interleave(self):
+        other = self._other_file("Mix in the pages of")
+        if other:
+            c = self.ask("In which order are the pages of the other file?", "First to last", "Last to first", "Cancel")
+            if c != "Cancel":
+                self.doc.interleave(other, c == "Last to first")
+
+    @guard
     def rotate_left(self):
         self.doc.rotate(self.tab.target_pages(), -90)
 
@@ -1044,12 +1293,94 @@ class MainWindow(QMainWindow):
 
     @guard
     def split(self):
-        v = FormDialog.ask(self, "Split", [("every", "Pages per file", 1, (1, max(len(self.doc) - 1, 1)))], "Choose folder…")
+        n, modes = len(self.doc), ["Every number of pages", "Page ranges", "Chapters of the outline"]
+
+        def groups(v):
+            if v["mode"] == modes[0]:
+                k = v["every"]
+                return [(f"{i // k + 1:03d}", range(i, min(i + k, n))) for i in range(0, n, k)]
+            if v["mode"] == modes[1]:
+                return [(f"pages {g[0] + 1}-{g[-1] + 1}" if len(g) > 1 else f"page {g[0] + 1}", g) for g in engine.parse_ranges(v["ranges"], n)]
+            return [(f"{i:02d} {t}", g) for i, (t, g) in enumerate(self.doc.chapters(), 1)]
+
+        def check(v):
+            try:
+                groups(v)
+            except PdfError as e:
+                return str(e)
+        v = FormDialog.ask(self, "Split", [("mode", "Split by", modes[0], modes), ("every", "Pages per file", 1, (1, max(n - 1, 1))),
+                                           ("ranges", "Page ranges", f"1-{n}")], "Choose folder…",
+                           "Ranges look like this: 1-3, 5, 8-. Each one becomes a file.", check)
         folder = v and QFileDialog.getExistingDirectory(self, "Save the parts in")
         if folder:
             with busy():
-                out = self.doc.split(v["every"], folder, os.path.splitext(self.name(self.doc))[0])
+                out = self.doc.split_groups(groups(v), folder, os.path.splitext(self.name(self.doc))[0])
             self.done(f"Created {len(out)} files")
+
+    # ---- converting ------------------------------------------------------
+    def _target(self, title, ext, label):
+        base = os.path.splitext(self.doc.path or self.name(self.doc))[0]
+        return QFileDialog.getSaveFileName(self, title, base + ext, f"{label} (*{ext})")[0]
+
+    def _offer_open(self, path):
+        if self.ask(f"Saved “{os.path.basename(path)}”. Open it now?", "Open", "Close") == "Open":
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    @guard
+    def to_word(self):
+        self.view.commit_editor()
+        path = self._target("Convert to Word", ".docx", "Word document")
+        if path and self.run_job(convert.to_word(self.doc, path), "Converting to Word…"):
+            self._offer_open(path)
+
+    @guard
+    def to_excel(self):
+        self.view.commit_editor()
+        path = self._target("Convert to Excel", ".xlsx", "Excel workbook")
+        if path and self.run_job(convert.to_excel(self.doc, path), "Reading tables…"):
+            self._offer_open(path)
+
+    @guard
+    def to_slides(self):
+        self.view.commit_editor()
+        path = self._target("Convert to PowerPoint", ".pptx", "PowerPoint presentation")
+        if path:
+            with busy():
+                job = convert.to_slides(self.doc, path)
+            if self.run_job(job, "Creating slides…"):
+                self._offer_open(path)
+
+    @guard
+    def extract_pictures(self):
+        folder = QFileDialog.getExistingDirectory(self, "Save the pictures in")
+        if folder:
+            with busy():
+                out = self.doc.extract_pictures(folder, os.path.splitext(self.name(self.doc))[0])
+            if not out:
+                raise PdfError("This PDF contains no pictures.")
+            self.done(f"Saved {len(out)} pictures")
+
+    @guard
+    def recognise(self):
+        self.view.commit_editor()
+        self.doc._require(engine.MODIFY)
+        pages = self.doc.pages_without_text()
+        if not pages:
+            raise PdfError("All pages already contain text, so there is nothing to recognise.")
+        with busy():
+            langs = convert.ocr_languages()
+        if not langs:
+            raise PdfError("Windows has no text recognition language installed. Add one in Settings → Time & language → Language.")
+        names = [n for _, n in langs]
+        v = FormDialog.ask(self, "Recognise text", [("lang", "Language", names[0], names)], "Recognise",
+                           f"{len(pages)} of {len(self.doc)} pages have no text. Recognised text is added invisibly, so you can search and copy it.")
+        if v:
+            with busy():
+                job = convert.ocr(self.doc, pages, langs[names.index(v["lang"])][0])
+            found = self.run_job(job, f"Recognising text on {len(pages)} pages…")
+            if found:
+                self.doc.add_ocr(found)
+                self.done(f"Found {sum(map(len, found.values()))} words. Save to keep them.")
 
     # ---- protect and output ----------------------------------------------
     @guard

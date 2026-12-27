@@ -99,7 +99,7 @@ class MergeDialog(QDialog):
         row.addWidget(remove)
         row.addStretch()
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("PDFs and images are joined from top to bottom. Drag to change the order."))
+        lay.addWidget(QLabel("PDFs, Office files, images and text are joined from top to bottom. Drag to change the order."))
         lay.addWidget(self.list)
         lay.addLayout(row)
         lay.addWidget(_buttons(self, "Merge"))
