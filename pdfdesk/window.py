@@ -1282,10 +1282,11 @@ class MainWindow(QMainWindow):
     @guard
     def merge(self):
         d = MergeDialog(self, OPENABLE)
-        if self.doc and self.doc.path:
-            d.list.addItem(self.doc.path)
-        if d.exec() and d.paths():
-            docs = [self.load(p) for p in d.paths()]
+        if self.view:
+            self.view.commit_editor()
+            d.add_doc(self.doc, self.name(self.doc))
+        if d.exec():
+            docs = [self.load(e) if isinstance(e, str) else e for e in d.entries()]
             if all(docs):
                 with busy():
                     new = PdfDoc.merge(docs)
@@ -1310,7 +1311,8 @@ class MainWindow(QMainWindow):
                 return str(e)
         v = FormDialog.ask(self, "Split", [("mode", "Split by", modes[0], modes), ("every", "Pages per file", 1, (1, max(n - 1, 1))),
                                            ("ranges", "Page ranges", f"1-{n}")], "Choose folder…",
-                           "Ranges look like this: 1-3, 5, 8-. Each one becomes a file.", check)
+                           "Ranges look like this: 1-3, 5, 8-. Each one becomes a file.", check,
+                           only={"every": ("mode", modes[0]), "ranges": ("mode", modes[1])})
         folder = v and QFileDialog.getExistingDirectory(self, "Save the parts in")
         if folder:
             with busy():

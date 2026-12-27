@@ -16,11 +16,11 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PDF Desk Setup")]
 [assembly: AssemblyProduct("PDF Desk")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
 
 static class Program
 {
-    const string App = "PDF Desk", Version = "1.2.0", ProgId = "PDFDesk.Document";
+    const string App = "PDF Desk", Version = "1.2.1", ProgId = "PDFDesk.Document";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\PDF Desk";
     const string ExeClass = @"Software\Classes\Applications\PDF Desk.exe";
     const string Manifest = "installed-files.txt";

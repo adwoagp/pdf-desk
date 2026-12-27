@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QListWidget, QListWidgetItem
 
 from . import theme
+from .convert import OFFICE
 from .view import to_image
 
 COLUMNS, SHOWN = 5, 10
@@ -15,7 +16,7 @@ LOCK, PAGE, CLOUD = 0xE72E, 0xE7C3, 0xE753
 CLOUD_ONLY = 0x1000 | 0x400000  # offline, or OneDrive would have to download it first
 
 
-def _card(img=None, symbol=None):
+def card(img=None, symbol=None):
     """A page with a border: the first page, or a symbol when it cannot be shown."""
     k = 2
     pm = QPixmap(THUMB * k)
@@ -37,19 +38,28 @@ def _card(img=None, symbol=None):
     return pm
 
 
-def first_page(path):
-    """Thumbnail of a file. Nothing is written to disk."""
+def preview_doc(doc):
+    """(thumbnail, number of pages) of an open document."""
+    page = doc[0]
+    k = min(2 * THUMB.width() / page.rect.width, 2 * THUMB.height() / page.rect.height)
+    return card(to_image(page.get_pixmap(matrix=mu.Matrix(k, k), alpha=False))), doc.page_count
+
+
+def preview(path):
+    """(thumbnail, number of pages or None) of a file. Nothing is written to disk."""
     try:
         if os.stat(path).st_file_attributes & CLOUD_ONLY:
-            return _card(symbol=CLOUD)
+            return card(symbol=CLOUD), None
+        if path.lower().endswith(OFFICE):  # only known after converting
+            return card(symbol=PAGE), None
         with mu.open(path) as doc:
-            if doc.needs_pass:
-                return _card(symbol=LOCK)
-            page = doc[0]
-            k = min(2 * THUMB.width() / page.rect.width, 2 * THUMB.height() / page.rect.height)
-            return _card(to_image(page.get_pixmap(matrix=mu.Matrix(k, k), alpha=False)))
+            return (card(symbol=LOCK), None) if doc.needs_pass else preview_doc(doc)
     except Exception:  # damaged or unreadable: the file name is still useful
-        return _card(symbol=PAGE)
+        return card(symbol=PAGE), None
+
+
+def first_page(path):
+    return preview(path)[0]
 
 
 class RecentFiles(QListWidget):
@@ -71,7 +81,7 @@ class RecentFiles(QListWidget):
     def show_files(self, paths):
         self.clear()
         for p in paths[:SHOWN]:
-            it = QListWidgetItem(QIcon(_card()), os.path.basename(p))
+            it = QListWidgetItem(QIcon(card()), os.path.basename(p))
             it.setData(Qt.UserRole, p)
             it.setToolTip(p)
             it.setSizeHint(CELL - QSize(8, 8))

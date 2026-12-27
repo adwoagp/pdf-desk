@@ -1,11 +1,14 @@
 """Small dialogs used by the main window."""
 import os
 
-from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtCore import QBuffer, QIODevice, QItemSelectionModel, QPointF, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-                               QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QPushButton, QSpinBox,
+                               QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QPushButton, QSpinBox,
                                QVBoxLayout, QWidget)
+
+from . import recent
 
 
 def _buttons(dlg, ok_text):
@@ -17,16 +20,20 @@ def _buttons(dlg, ok_text):
 
 
 class FormDialog(QDialog):
-    """fields: (key, label, default[, options]) with the widget chosen by the default's type."""
+    """fields: (key, label, default[, extra]) with the widget chosen by the default's type.
 
-    def __init__(self, parent, title, fields, ok_text="OK", note="", check=None):
+    extra is a list of choices, a (lowest, highest) tuple for numbers, or "password".
+    only: {key: (other key, value)} enables a field only while the other one has that value.
+    """
+
+    def __init__(self, parent, title, fields, ok_text="OK", note="", check=None, only=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setMinimumWidth(380)
         self.widgets, self.check = {}, check
         form = QFormLayout()
         for key, label, default, *opt in fields:
-            if opt and isinstance(opt[0], (list, tuple)):
+            if opt and isinstance(opt[0], list):
                 w = QComboBox()
                 w.addItems([str(o) for o in opt[0]])
                 w.setCurrentText(str(default))
@@ -36,11 +43,11 @@ class FormDialog(QDialog):
                 label = ""
             elif isinstance(default, int):
                 w = QSpinBox()
-                w.setRange(*(opt or (1, 9999)))
+                w.setRange(*(opt[0] if opt else (1, 9999)))
                 w.setValue(default)
             elif isinstance(default, float):
                 w = QDoubleSpinBox()
-                w.setRange(*(opt or (0, 9999)))
+                w.setRange(*(opt[0] if opt else (0, 9999)))
                 w.setValue(default)
             else:
                 w = QLineEdit(default)
@@ -48,6 +55,10 @@ class FormDialog(QDialog):
                     w.setEchoMode(QLineEdit.Password)
             self.widgets[key] = w
             form.addRow(label, w)
+        for key, (other, value) in (only or {}).items():
+            box, w = self.widgets[other], self.widgets[key]
+            box.currentTextChanged.connect(lambda t, w=w, value=value: w.setEnabled(t == value))
+            w.setEnabled(box.currentText() == value)
         lay = QVBoxLayout(self)
         if note:
             n = QLabel(note)
@@ -83,33 +94,100 @@ class FormDialog(QDialog):
 
 
 class MergeDialog(QDialog):
+    """Files to join, with first-page thumbnails. Entries are paths, or an already open PdfDoc."""
+
     def __init__(self, parent, pattern):
         super().__init__(parent)
         self.setWindowTitle("Merge files")
-        self.resize(520, 360)
+        self.resize(560, 620)
         self.pattern = pattern
         self.list = QListWidget()
         self.list.setSelectionMode(QListWidget.ExtendedSelection)
         self.list.setDragDropMode(QListWidget.InternalMove)
-        add, remove = QPushButton("Add files…"), QPushButton("Remove")
-        add.clicked.connect(self.add)
-        remove.clicked.connect(lambda: [self.list.takeItem(self.list.row(i)) for i in self.list.selectedItems()])
+        self.list.setIconSize(QSize(84, 105))
+        self.list.setSpacing(3)
+        self.list.setTextElideMode(Qt.ElideMiddle)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.list.setAccessibleName("Files to merge")
         row = QHBoxLayout()
-        row.addWidget(add)
-        row.addWidget(remove)
+        for text, slot in (("Add files…", self.add), ("Remove", self.remove), ("Move up", lambda: self.move(-1)),
+                           ("Move down", lambda: self.move(1))):
+            b = QPushButton(text)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _=False, slot=slot: slot())
+            row.addWidget(b)
         row.addStretch()
+        self.problem = QLabel(objectName="problem")
+        self.problem.hide()
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("PDFs, Office files, images and text are joined from top to bottom. Drag to change the order."))
+        lay.addWidget(QLabel("Files are joined from top to bottom. Drag to change the order."))
         lay.addWidget(self.list)
         lay.addLayout(row)
+        lay.addWidget(self.problem)
         lay.addWidget(_buttons(self, "Merge"))
+        self.docs, self.todo = {}, []
+        self.timer = QTimer(self, interval=5, timeout=self._next)
 
     def add(self):
-        for p in QFileDialog.getOpenFileNames(self, "Add files", "", self.pattern)[0]:
-            self.list.addItem(p)
+        self.add_paths(QFileDialog.getOpenFileNames(self, "Add files", "", self.pattern)[0])
 
-    def paths(self):
-        return [self.list.item(i).text() for i in range(self.list.count())]
+    def add_paths(self, paths):
+        for p in paths:
+            self._row(os.path.basename(p), p, p)
+
+    def add_doc(self, doc, name):
+        key = f"open:{len(self.docs)}"
+        self.docs[key] = doc
+        self._row(name, key, doc.path or name)
+
+    def _row(self, name, key, tip):
+        it = QListWidgetItem(QIcon(recent.card()), name)
+        it.setData(Qt.UserRole, key)
+        it.setToolTip(tip)
+        self.list.addItem(it)
+        self.todo.append(it)
+        self.problem.hide()
+        self.timer.start()
+
+    def _next(self):
+        """One thumbnail at a time, so the dialog stays responsive."""
+        if not self.todo:
+            return self.timer.stop()
+        it = self.todo.pop(0)
+        if self.list.row(it) < 0:  # removed meanwhile
+            return
+        key = it.data(Qt.UserRole)
+        pm, pages = recent.preview_doc(self.docs[key].doc) if key in self.docs else recent.preview(key)
+        ic = QIcon(pm)
+        ic.addPixmap(pm, QIcon.Selected)
+        it.setIcon(ic)
+        if pages:
+            it.setText(f"{it.text()}\n{pages} page{'s' * (pages != 1)}")
+
+    def remove(self):
+        for it in self.list.selectedItems():
+            self.list.takeItem(self.list.row(it))
+
+    def move(self, step):
+        rows = sorted((self.list.row(i) for i in self.list.selectedItems()), reverse=step > 0)
+        if rows and 0 <= rows[0] + step < self.list.count():
+            for r in rows:
+                it = self.list.takeItem(r)
+                self.list.insertItem(r + step, it)
+                it.setSelected(True)
+                self.list.setCurrentItem(it, QItemSelectionModel.NoUpdate)
+
+    def entries(self):
+        keys = [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+        return [self.docs.get(k, k) for k in keys]
+
+    def accept(self):
+        if self.list.count() < 2:
+            self.problem.setText("Add at least two files.")
+            self.problem.show()
+        else:
+            super().accept()
 
 
 class _Pad(QWidget):
