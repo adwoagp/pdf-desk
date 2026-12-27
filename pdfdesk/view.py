@@ -51,11 +51,15 @@ class PageView(QAbstractScrollArea):
     cropChosen = Signal(int, object)
     linkClicked = Signal(str)
     failed = Signal(str)
+    historyChanged = Signal()
+    escaped = Signal()
 
     def __init__(self, doc, parent=None):
         super().__init__(parent)
         self.doc = doc
         self.zoom, self.fit = 1.0, "width"
+        self.continuous, self.columns, self.span = True, 1, 1
+        self.back, self.forward = [], []   # earlier and later views, for the bottom bar
         self.tool = "select"
         self.invert = False
         self.canvas = QColor("#e4e7eb")
@@ -83,6 +87,8 @@ class PageView(QAbstractScrollArea):
         self.editor = None
         self._edit = None
         self._render_timer = QTimer(self, interval=0, singleShot=True, timeout=self._render_next)
+        # Owned by the view: a free-standing timer could fire after the tab was closed and corrupt memory.
+        self.fit_timer = QTimer(self, interval=0, singleShot=True, timeout=self.apply_fit)
         self._tile_timer = QTimer(self, interval=140, singleShot=True, timeout=self._render_tile)
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
@@ -97,22 +103,49 @@ class PageView(QAbstractScrollArea):
         return self.zoom * 96 / 72
 
     def relayout(self):
-        self.geo, y = [], GAP / self.scale
+        # per page: top, width, height, rotation matrix, its inverse, left (top and left in pixels)
+        self.geo = []
         for page in self.doc.doc:
             r = page.rect
-            self.geo.append([y, r.width, r.height, mu.Matrix(page.rotation_matrix), mu.Matrix(page.derotation_matrix)])
-            y += r.height + GAP / self.scale
+            self.geo.append([0, r.width, r.height, mu.Matrix(page.rotation_matrix), mu.Matrix(page.derotation_matrix), 0])
         self._bars()
+
+    def row(self, p):
+        """The pages shown side by side with page p."""
+        first = p - p % self.columns
+        return range(first, min(first + self.columns, len(self.geo)))
+
+    def set_layout(self, continuous, columns):
+        """Scroll through all pages or show one row at a time, with one or two pages side by side."""
+        self.commit_editor()
+        page, self.continuous, self.columns = self.current, continuous, columns
+        self._tile = None
+        self._bars()
+        if self.fit:
+            self.apply_fit()
+        self.goto(page, record=False)
 
     def _bars(self):
         s, y = self.scale, GAP
-        for g in self.geo:
-            g[0] = y
-            y += round(g[2] * s) + GAP
-        w = max((g[1] for g in self.geo), default=1) * s + 2 * GAP
+        rows = [self.row(p) for p in range(0, len(self.geo), self.columns)]
+        if not self.continuous:
+            rows = [self.row(self.current)]
+
+        def width(row):
+            return sum(round(self.geo[p][1] * s) for p in row) + GAP * (len(row) - 1)
+        # A last odd page keeps its place on the left, as in a book.
+        whole = max((width(r) for r in rows), default=1)
+        self.span = whole + 2 * GAP
+        for r in rows:
+            full = width(r) if len(r) == self.columns else width(r) * 2 + GAP
+            x = GAP + max(whole - full, 0) / 2
+            for p in r:
+                self.geo[p][0], self.geo[p][5] = y, x
+                x += round(self.geo[p][1] * s) + GAP
+            y += max(round(self.geo[p][2] * s) for p in r) + GAP
         vp = self.viewport()
         for bar, total, page in ((self.verticalScrollBar(), y, vp.height()),
-                                 (self.horizontalScrollBar(), int(w), vp.width())):
+                                 (self.horizontalScrollBar(), int(self.span), vp.width())):
             bar.setPageStep(page)
             bar.setSingleStep(48)
             bar.setRange(0, max(0, total - page))
@@ -120,14 +153,14 @@ class PageView(QAbstractScrollArea):
 
     def page_rect(self, p):
         """Where page p is drawn, in viewport pixels."""
-        top, w, h = self.geo[p][:3]
-        s = self.scale
-        vw = self.viewport().width()
-        span = max(g[1] for g in self.geo) * s + 2 * GAP
-        x = (vw - w * s) / 2 if span <= vw else (span - w * s) / 2 - self.horizontalScrollBar().value()
+        top, w, h, _, _, left = self.geo[p]
+        s, vw = self.scale, self.viewport().width()
+        x = left + ((vw - self.span) / 2 if self.span <= vw else -self.horizontalScrollBar().value())
         return QRectF(round(x), top - self.verticalScrollBar().value(), round(w * s), round(h * s))
 
     def visible(self):
+        if not self.continuous:
+            return list(self.row(self.current)) if self.geo else []
         h = self.viewport().height()
         out = []
         top = self.verticalScrollBar().value()
@@ -155,14 +188,66 @@ class PageView(QAbstractScrollArea):
         return QRectF(o.x() + r.x0 * s, o.y() + r.y0 * s, r.width * s, r.height * s)
 
     # ---- navigation and zoom ---------------------------------------------
-    def goto(self, p, rect=None):
+    def goto(self, p, rect=None, record=True):
+        """Show page p, or a place on it. A jump to another page can be undone with view_back."""
         p = min(max(p, 0), len(self.geo) - 1)
-        y = self.geo[p][0] - GAP // 2
+        if record and p != self.current:
+            self.back = (self.back + [self._place()])[-100:]
+            self.forward = []
+            self.historyChanged.emit()
+        self._show(p)
+        y = self.geo[p][0] - GAP // 2 if self.continuous else 0
         if rect is not None:
             r = mu.Rect(rect) * self.geo[p][3]
             y = self.geo[p][0] + r.y0 * self.scale - self.viewport().height() / 3
         self.verticalScrollBar().setValue(int(y))
         self._scrolled()
+        if p != self.current and p in self.visible():  # near the end, several pages share the last position
+            self.current = p
+            self.pageChanged.emit(p)
+
+    def _show(self, p):
+        """Make p the current page; needed first when only one row is laid out."""
+        if p != self.current:
+            other_row = p not in self.row(self.current)
+            self.current = p
+            if not self.continuous and other_row:
+                self._tile = None
+                self.commit_editor()
+                self._bars()
+            self.pageChanged.emit(p)
+
+    def _place(self):
+        top = (self.verticalScrollBar().value() - self.geo[self.current][0]) / self.scale
+        return self.current, top, self.zoom, self.fit
+
+    def _travel(self, src, dst):
+        if src:
+            dst.append(self._place())
+            page, top, zoom, fit = src.pop()
+            page = min(page, len(self.geo) - 1)
+            self.set_zoom(zoom, fit=fit)
+            self._show(page)
+            self.verticalScrollBar().setValue(round(self.geo[page][0] + top * self.scale))
+            self._scrolled()
+            self.historyChanged.emit()
+
+    def view_back(self):
+        self._travel(self.back, self.forward)
+
+    def view_forward(self):
+        self._travel(self.forward, self.back)
+
+    def step(self, direction, at_end=False):
+        """Next or previous page, or pair of pages. False at the first or last one."""
+        row = self.row(self.current)
+        p = row[-1] + 1 if direction > 0 else row[0] - 1
+        if not 0 <= p < len(self.geo):
+            return False
+        self.goto(self.row(p)[0], record=False)
+        if at_end:
+            self.verticalScrollBar().setValue(self.verticalScrollBar().maximum())
+        return True
 
     def set_zoom(self, zoom, anchor=None, fit=None):
         zoom = min(max(zoom, 0.1), 16)
@@ -186,15 +271,18 @@ class PageView(QAbstractScrollArea):
     def apply_fit(self):
         if not self.fit or not self.geo:
             return
-        _, w, h = self.geo[min(self.current, len(self.geo) - 1)][:3]
-        vw, vh = self.viewport().width() - 2 * GAP, self.viewport().height() - GAP
+        row = self.row(min(self.current, len(self.geo) - 1))
+        w, h = sum(self.geo[p][1] for p in row), max(self.geo[p][2] for p in row)
+        if len(row) < self.columns:
+            w *= 2
+        vw, vh = self.viewport().width() - (self.columns + 1) * GAP, self.viewport().height() - 2 * GAP
         z = vw / w if self.fit == "width" else min(vw / w, vh / h)
         page, at_top = self.current, self.verticalScrollBar().value() == 0
         self.set_zoom(z * 72 / 96, fit=self.fit)
         if at_top:
             self.verticalScrollBar().setValue(0)
         if self.fit == "page":
-            self.goto(page)
+            self.goto(page, record=False)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -206,13 +294,14 @@ class PageView(QAbstractScrollArea):
     def _scrolled(self):
         self._place_editor()
         self._tile_timer.start()
-        mid = self.verticalScrollBar().value() + self.viewport().height() * 0.4
+        top, height = self.verticalScrollBar().value(), self.viewport().height()
         cur = 0
-        for p, g in enumerate(self.geo):
-            if g[0] <= mid:
-                cur = p
-            else:
+        for p in self.visible():  # the first page that is mostly in view, or fills half of the window
+            start, size = self.geo[p][0], self.geo[p][2] * self.scale
+            cur = p
+            if min(start + size, top + height) - max(start, top) >= min(size, height) / 2:
                 break
+        cur = self.current if not self.continuous or self.current in self.row(cur) else self.row(cur)[0]
         if cur != self.current:
             self.current = cur
             self.pageChanged.emit(cur)
@@ -222,8 +311,19 @@ class PageView(QAbstractScrollArea):
         if e.modifiers() & Qt.ControlModifier:
             self.set_zoom(self.zoom * 1.0015 ** e.angleDelta().y(), e.position().toPoint())
             e.accept()
+        elif not self.continuous and self._turn(-e.angleDelta().y()):
+            e.accept()
         else:
             super().wheelEvent(e)
+
+    def _turn(self, direction):
+        """With one row at a time, scrolling past its end shows the next one."""
+        bar = self.verticalScrollBar()
+        if direction > 0 and bar.value() >= bar.maximum():
+            return self.step(1)
+        if direction < 0 and bar.value() <= bar.minimum():
+            return self.step(-1, at_end=True)
+        return False
 
     # ---- rendering -------------------------------------------------------
     def _target_scale(self, p):
@@ -288,8 +388,8 @@ class PageView(QAbstractScrollArea):
             for p in [p for p in self._cache if p >= len(self.doc)]:
                 del self._cache[p]
             self.hits, self.hit = [], -1
+            self.current = max(min(self.current, len(self.doc) - 1), 0)
             self.relayout()
-            self.current = min(self.current, len(self.geo) - 1)
             self._scrolled()
         self._tile_timer.start()
         self.viewport().update()
@@ -730,16 +830,21 @@ class PageView(QAbstractScrollArea):
         elif ctrl and e.key() == Qt.Key_A:
             self.select_all()
         elif e.key() == Qt.Key_Escape:
+            busy = self.tool not in ("select", "hand") or self.sel or self._sel_words
             self._sel_words = None
             self.set_tool("select")
+            if not busy:
+                self.escaped.emit()
         elif e.key() == Qt.Key_Home:
+            self.goto(0)
             bar.setValue(0)
         elif e.key() == Qt.Key_End:
+            self.goto(len(self.geo) - 1)
             bar.setValue(bar.maximum())
-        elif e.key() in (Qt.Key_PageDown, Qt.Key_Space):
-            bar.setValue(bar.value() + int(bar.pageStep() * 0.9))
-        elif e.key() == Qt.Key_PageUp:
-            bar.setValue(bar.value() - int(bar.pageStep() * 0.9))
+        elif e.key() in (Qt.Key_PageDown, Qt.Key_Space, Qt.Key_PageUp):
+            way = -1 if e.key() == Qt.Key_PageUp else 1
+            if self.continuous or not self._turn(way):
+                bar.setValue(bar.value() + way * int(bar.pageStep() * 0.9))
         else:
             super().keyPressEvent(e)
 

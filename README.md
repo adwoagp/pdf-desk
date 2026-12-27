@@ -6,7 +6,7 @@ Made by Genta Prekazi
 
 A light PDF viewer and editor for Windows. Everything stays on your PC.
 
-- View, search, print, dark mode; every double-clicked PDF opens as a tab in one window
+- View one or two pages, scrolling or page by page, full screen, search, print, dark mode; every double-clicked PDF opens as a tab in one window
 - Edit text and images, add text, page numbers and watermarks, fill in forms
 - Highlight, notes, drawing, shapes, stamps, signature
 - Cut, copy, paste, reorder, rotate, replace, crop, merge, split and mix pages; 2 or 4 pages per sheet; bookmarks

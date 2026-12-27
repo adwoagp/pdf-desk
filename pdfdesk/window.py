@@ -1,5 +1,6 @@
 """Main window: tabs, tool strips, side panels and file handling."""
 import functools
+import math
 import os
 import time
 
@@ -10,7 +11,7 @@ from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressDialog, QPushButton,
-                               QSpinBox, QSplitter, QStackedWidget, QStatusBar, QTabWidget, QToolButton, QTreeWidget,
+                               QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget, QTabWidget, QToolButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import convert, engine, fonts, theme, update
@@ -66,6 +67,8 @@ class Thumbs(QListWidget):
         self.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.setAccessibleName("Page thumbnails")
         self.timer = QTimer(self, interval=15, singleShot=True, timeout=self._render)
+        # Timers are children of the widget, so they cannot fire after it is gone.
+        self.drop_timer = QTimer(self, interval=0, singleShot=True, timeout=lambda: self.moved.emit(*self.dropped))
         self.verticalScrollBar().valueChanged.connect(lambda _: self.timer.start())
         self.refresh(None)
 
@@ -140,7 +143,8 @@ class Thumbs(QListWidget):
         e.setDropAction(Qt.IgnoreAction)
         e.accept()
         pages = self.selected()
-        QTimer.singleShot(0, lambda: self.moved.emit(pages, before))
+        self.dropped = pages, before
+        self.drop_timer.start()
 
 
 class DocTab(QSplitter):
@@ -365,7 +369,7 @@ class MainWindow(QMainWindow):
 
     def _build(self):
         B, T = self._button, self._tool
-        header = QWidget(objectName="header")
+        header = self.header = QWidget(objectName="header")
         h = QHBoxLayout(header)
         h.setContentsMargins(8, 4, 8, 4)
         self.b_save = B(0xE74E, "Save", self.save, "Ctrl+S", under=False)
@@ -493,7 +497,16 @@ class MainWindow(QMainWindow):
         self.recent.itemActivated.connect(lambda it: self.open(it.data(Qt.UserRole)))
         self.recent_label = QLabel("Recently opened", objectName="heading")
         lay.addSpacing(18)
-        lay.addWidget(self.recent_label, alignment=Qt.AlignHCenter)
+        heading = QHBoxLayout()
+        heading.addStretch()
+        heading.addWidget(self.recent_label)
+        heading.addSpacing(12)
+        self.b_clear = QPushButton("Clear all")
+        self.b_clear.setToolTip("Empty this list. The files themselves are not deleted.")
+        self.b_clear.clicked.connect(lambda: self.clear_recent())
+        heading.addWidget(self.b_clear)
+        heading.addStretch()
+        lay.addLayout(heading)
         lay.addWidget(self.recent, alignment=Qt.AlignHCenter)
         lay.addStretch()
         self.stack = QStackedWidget()
@@ -516,24 +529,7 @@ class MainWindow(QMainWindow):
         v.addWidget(mid, 1)
         self.setCentralWidget(root)
 
-        bar = QStatusBar()
-        self.setStatusBar(bar)
-        self.page_box = QSpinBox()
-        self.page_box.setAccessibleName("Page number")
-        self.page_box.setButtonSymbols(QSpinBox.NoButtons)
-        self.page_box.setFixedWidth(56)
-        self.page_box.editingFinished.connect(lambda: self.view and self.view.goto(self.page_box.value() - 1))
-        self.page_total = QLabel()
-        self.zoom_label = QToolButton()
-        self.zoom_label.setPopupMode(QToolButton.InstantPopup)
-        zm = QMenu(self)
-        for z in (50, 75, 100, 125, 150, 200, 400, 800):
-            zm.addAction(f"{z}%", lambda z=z: self.view and self.view.set_zoom(z / 100))
-        self.zoom_label.setMenu(zm)
-        self.doc_widgets += [self.page_box, self.zoom_label]
-        self.page_word = QLabel("Page")
-        for w in (self.page_word, self.page_box, self.page_total, self.zoom_label):
-            bar.addPermanentWidget(w)
+        v.addWidget(self._bottom())
 
         menu = QMenu(self)
         for label, f in (("New blank PDF", self.new), ("Merge files…", self.merge), (None, None),
@@ -547,6 +543,111 @@ class MainWindow(QMainWindow):
             a.setShortcut(QKeySequence(key))
             a.triggered.connect(lambda _=0, f=f: f())
             self.addAction(a)
+
+    ZOOMS = (25, 50, 75, 100, 125, 150, 200, 400, 800)
+    LAYOUTS = (("single", "One page at a time", False, 1), ("scroll", "Scroll through pages", True, 1),
+               ("pair", "Two pages at a time", False, 2), ("pairs", "Scroll through pairs of pages", True, 2))
+
+    def _bottom(self):
+        """Page arrows and view history on the left, page layout, zoom and full screen on the right."""
+        def B(code, text, slot, key=None, tip=None, checkable=False):
+            b = self._button(code, text, slot, key, tip, checkable, under=False)
+            b.setIconSize(QSize(18, 18))
+            return b
+        self.bottom = QWidget(objectName="bottom")
+        lay = QHBoxLayout(self.bottom)
+        lay.setContentsMargins(8, 3, 8, 3)
+        lay.setSpacing(3)
+        self.page_box = QSpinBox()
+        self.page_box.setAccessibleName("Page number")
+        self.page_box.setButtonSymbols(QSpinBox.NoButtons)
+        self.page_box.setFixedWidth(56)
+        self.page_box.setAlignment(Qt.AlignCenter)
+        self.page_box.editingFinished.connect(lambda: self.view and self.view.goto(self.page_box.value() - 1))
+        self.page_total = QLabel()
+        self.b_first = B("first", "First page", lambda: self.view.goto(0))
+        self.b_prev = B("previous", "Previous page", lambda: self.view.step(-1), "Ctrl+PgUp")
+        self.b_next = B("next", "Next page", lambda: self.view.step(1), "Ctrl+PgDown")
+        self.b_last = B("last", "Last page", lambda: self.view.goto(len(self.doc) - 1))
+        self.b_back = B(0xE72B, "Back", lambda: self.view.view_back(), "Alt+Left", "Back to where you were before")
+        self.b_forward = B(0xE72A, "Forward", lambda: self.view.view_forward(), "Alt+Right", "Forward again")
+        self.message = QLabel(objectName="dim")
+        self.message.setAlignment(Qt.AlignCenter)
+        self.message.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.message_timer = QTimer(self, interval=6000, singleShot=True, timeout=self.message.clear)
+        for w in (self.b_first, self.b_prev, self.page_box, self.page_total, self.b_next, self.b_last):
+            lay.addWidget(w)
+        lay.addSpacing(8)
+        lay.addWidget(self.b_back)
+        lay.addWidget(self.b_forward)
+        lay.addWidget(self.message, 1)
+        self.b_layouts = []
+        for code, name, continuous, columns in self.LAYOUTS:
+            b = B(code, name, lambda c=continuous, n=columns: self.set_layout(c, n), checkable=True)
+            self.b_layouts.append(b)
+            lay.addWidget(b)
+        lay.addSpacing(8)
+        self.zoom_slider = QSlider(Qt.Horizontal)
+        self.zoom_slider.setRange(0, 1000)
+        self.zoom_slider.setFixedWidth(130)
+        self.zoom_slider.setAccessibleName("Zoom")
+        self.zoom_slider.valueChanged.connect(lambda v: self.view and self.view.set_zoom(0.1 * 160 ** (v / 1000)))
+        self.zoom_box = QComboBox()
+        self.zoom_box.setEditable(True)
+        self.zoom_box.setInsertPolicy(QComboBox.NoInsert)
+        self.zoom_box.addItems([f"{z}%" for z in self.ZOOMS] + ["Fit width", "Fit page"])
+        self.zoom_box.setFixedWidth(92)
+        self.zoom_box.setAccessibleName("Zoom level")
+        self.zoom_box.setCompleter(None)
+        self.zoom_box.activated.connect(lambda _: self._zoom_typed())
+        self.zoom_box.lineEdit().returnPressed.connect(self._zoom_typed)
+        self.b_full = B(0xE740, "Full screen", self.full_screen, "F11", "Full screen. Esc or F11 leaves it.", checkable=True)
+        for w in (B(0xE738, "Zoom out", lambda: self.zoom(1 / 1.2)), self.zoom_slider, B(0xE710, "Zoom in", lambda: self.zoom(1.2)),
+                  self.zoom_box, self.b_full):
+            lay.addWidget(w)
+        self.doc_widgets += [self.page_box, self.zoom_slider, self.zoom_box]
+        return self.bottom
+
+    def _zoom_typed(self):
+        text = self.zoom_box.currentText().strip()
+        if not self.view or text == f"{self.view.zoom * 100:.0f}%":  # Enter reports twice
+            return
+        if text in ("Fit width", "Fit page"):
+            self.fit("width" if text == "Fit width" else "page")
+        else:
+            try:
+                self.view.set_zoom(float(text.rstrip("% ").replace(",", ".")) / 100)
+            except ValueError:
+                self.sync()  # put the real value back
+        self.view.setFocus()
+
+    def set_layout(self, continuous, columns):
+        """Used for this document and remembered for the next ones."""
+        self.settings.setValue("layout", f"{int(continuous)},{columns}")
+        self.view.set_layout(continuous, columns)
+        self.sync()
+
+    def _saved_layout(self):
+        text = str(self.settings.value("layout") or "")
+        return next(((c, n) for _, _, c, n in self.LAYOUTS if text == f"{int(c)},{n}"), (True, 1))
+
+    def full_screen(self):
+        """Only the page and the bottom bar."""
+        on = not self.isFullScreen()
+        if on:
+            self.was = self.windowState()
+        for w in (self.header, self.strip):
+            w.setVisible(not on)
+        self.tabs.tabBar().setVisible(not on)
+        for i in range(self.tabs.count()):
+            self.tabs.widget(i).side.setVisible(not on)
+        self.setWindowState(Qt.WindowFullScreen if on else self.was)
+        self.b_full.setChecked(on)
+        if self.view:
+            self._tool_changed(self.view.tool)
+            self.view.setFocus()
+        if on:
+            self.done("Press Esc or F11 to leave full screen")
 
     def _update_bar(self):
         self.update_bar = QWidget(objectName="update")
@@ -697,7 +798,7 @@ class MainWindow(QMainWindow):
         title, hint, rows = self.HINTS.get(tool, ("", "", ()))
         mode = self.MODES[self.strip.currentIndex()]
         # Always present in these modes, so picking a tool does not change the zoom.
-        self.props.setVisible(self.view is not None and (bool(title) or mode in ("Edit", "Comment")))
+        self.props.setVisible(self.view is not None and not self.isFullScreen() and (bool(title) or mode in ("Edit", "Comment")))
         if not title:
             title, hint = "Options", "Choose a tool above."
         self.p_title.setText(title)
@@ -817,13 +918,15 @@ class MainWindow(QMainWindow):
         d = self.doc
         for w in self.doc_widgets:
             w.setEnabled(d is not None)
-        for w in (self.page_word, self.page_box, self.zoom_label):
-            w.setVisible(d is not None)
         self.stack.setCurrentWidget(self.tabs if d else self.welcome)
         if not d:
             self.setWindowTitle(APP)
             self.page_total.setText("")
-            self.zoom_label.setText("")
+            self.page_box.setSpecialValueText(" ")
+            self.page_box.setRange(0, 0)
+            self.zoom_box.setEditText("")
+            if self.isFullScreen():
+                self.full_screen()
             self.load_recent()
             self._tool_changed("")
             return
@@ -832,10 +935,23 @@ class MainWindow(QMainWindow):
         for b, name, word in ((self.b_undo, d.undo_name, "Undo"), (self.b_redo, d.redo_name, "Redo")):
             b.setEnabled(bool(name))
             b.setToolTip(f"{word} {name.lower()}" if name else word)
+        v = self.view
+        self.page_box.setSpecialValueText("")
         self.page_box.setRange(1, len(d))
-        self.page_box.setValue(self.view.current + 1)
-        self.page_total.setText(f"of {len(d)}  ")
-        self.zoom_label.setText(f"{self.view.zoom * 100:.0f}%")
+        self.page_box.setValue(v.current + 1)
+        self.page_total.setText(f"/ {len(d)}")
+        self.b_first.setEnabled(v.current > 0)
+        self.b_prev.setEnabled(v.row(v.current)[0] > 0)
+        self.b_next.setEnabled(v.row(v.current)[-1] < len(v.geo) - 1)
+        self.b_last.setEnabled(v.current < len(v.geo) - 1)
+        self.b_back.setEnabled(bool(v.back))
+        self.b_forward.setEnabled(bool(v.forward))
+        for b, (_, _, continuous, columns) in zip(self.b_layouts, self.LAYOUTS):
+            b.setChecked((continuous, columns) == (v.continuous, v.columns))
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(round(1000 * math.log(v.zoom / 0.1, 160)))
+        self.zoom_slider.blockSignals(False)
+        self.zoom_box.setEditText(f"{v.zoom * 100:.0f}%")
         for i in range(self.tabs.count()):
             t = self.tabs.widget(i)
             self.tabs.setTabText(i, ("● " if t.doc.dirty else "") + self.name(t.doc))
@@ -864,7 +980,8 @@ class MainWindow(QMainWindow):
         return made.get(box.clickedButton(), buttons[-1])
 
     def done(self, text):
-        self.statusBar().showMessage(text, 6000)
+        self.message.setText(text)
+        self.message_timer.start()
 
     # ---- files -----------------------------------------------------------
     def add_doc(self, doc):
@@ -873,6 +990,9 @@ class MainWindow(QMainWindow):
         v.failed.connect(self.error)
         v.pageChanged.connect(self.sync)
         v.zoomChanged.connect(self.sync)
+        v.historyChanged.connect(self.sync)
+        v.escaped.connect(lambda: self.isFullScreen() and self.full_screen())
+        v.set_layout(*self._saved_layout())
         v.toolChanged.connect(self._tool_changed)
         v.styleShown.connect(self._show_style)
         v.cropChosen.connect(self.crop)
@@ -883,7 +1003,7 @@ class MainWindow(QMainWindow):
             self.set_mode("View")
         self.tabs.setCurrentIndex(self.tabs.addTab(tab, self.name(doc)))
         self.sync()
-        QTimer.singleShot(0, v.apply_fit)
+        v.fit_timer.start()
         v.setFocus()
         return tab
 
@@ -1005,6 +1125,7 @@ class MainWindow(QMainWindow):
         self.recent.show_files([p for p in self._recent() if os.path.exists(p)])
         self.recent.setVisible(self.recent.count() > 0)
         self.recent_label.setVisible(self.recent.count() > 0)
+        self.b_clear.setVisible(self.recent.count() > 0)
 
     def _fill_recent(self, menu):
         menu.clear()

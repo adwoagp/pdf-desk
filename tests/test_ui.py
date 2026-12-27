@@ -175,7 +175,10 @@ def test_recent_thumbnails(win, tmp_path):
     red = lambda i: any(i.pixelColor(x, y).red() > 180 and i.pixelColor(x, y).green() < 60 for x in range(0, i.width(), 3) for y in range(0, i.height(), 3))
     assert red(img["ok"]) and not red(img["locked"]) and img["locked"] != img["bad"]
     os.remove(tmp_path / "ok.pdf")                      # the thumbnail does not keep the file locked
-    win.settings.setValue("recent", [str(tmp_path / "locked.pdf"), str(tmp_path / "bad.pdf")]); win.sync(); QTest.qWait(200)
+    win.settings.setValue("recent", [str(tmp_path / "locked.pdf"), str(tmp_path / "bad.pdf")]); win.sync()
+    for _ in range(250):
+        if not win.recent.timer.isActive(): break
+        QTest.qWait(20)
     assert win.recent.count() == 2 and not win.recent.timer.isActive() and win.recent.item(0).text() == "locked.pdf"
     ten = [str(tmp_path / f"{i}.pdf") for i in range(10)]
     for p in ten: open(p, "wb").write(build(1))
