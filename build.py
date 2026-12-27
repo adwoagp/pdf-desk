@@ -10,6 +10,7 @@ here = os.path.dirname(os.path.abspath(__file__))
 work = os.path.join(tempfile.gettempdir(), "pdfdesk-build")
 icon = os.path.join(here, "app.ico")
 args = ["--noconfirm", "--windowed", "--name", "PDF Desk", "--icon", icon, "--add-data", icon + ";.",
+        "--add-data", os.path.join(here, "logo.png") + ";.", "--add-data", os.path.join(here, "LICENSE") + ";.", "--add-data", os.path.join(here, "app.png") + ";.",
         "--distpath", os.path.join(here, "dist"), "--workpath", work, "--specpath", work]
 for m in ("tkinter", "numpy", "PIL", "onnxruntime"):
     args += ["--exclude-module", m]

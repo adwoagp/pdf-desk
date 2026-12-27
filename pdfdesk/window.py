@@ -1,6 +1,7 @@
 """Main window: tabs, tool strips, side panels and file handling."""
 import functools
 import os
+import time
 
 import pymupdf as mu
 from PySide6.QtCore import QEventLoop, QRectF, QSettings, QSize, QStandardPaths, Qt, QTimer, QUrl, Signal
@@ -12,8 +13,8 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDial
                                QSpinBox, QSplitter, QStackedWidget, QStatusBar, QTabWidget, QToolButton, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import convert, engine, fonts, theme
-from .dialogs import FormDialog, MergeDialog, SignatureDialog
+from . import convert, engine, fonts, theme, update
+from .dialogs import AboutDialog, FormDialog, MergeDialog, SignatureDialog
 from .engine import NeedPassword, PdfDoc, PdfError, Style
 from .recent import RecentFiles
 from .view import MARKUPS, SHAPES, PageView, to_image
@@ -414,7 +415,8 @@ class MainWindow(QMainWindow):
                      B(0xE74E, "Save", self.save, tip="Save (Ctrl+S)"), B(0xE792, "Save as", self.save_as, tip="Save as (Ctrl+Shift+S)"),
                      B(0xE8C8, "Save a copy", self.save_copy, tip="Save a copy and keep working on this file"), B(0xEA35, "Save all", self.save_all), None,
                      B(0xE749, "Print", self.print_, tip="Print (Ctrl+P)"), B(0xE946, "Properties", self.properties), None,
-                     B(0xE8BB, "Close", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W"), B(0xE711, "Close all", self.close_all)],
+                     B(0xE8BB, "Close", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W"), B(0xE711, "Close all", self.close_all), None,
+                     B(0xE897, "About", self.about, tip="Version and author", needs_doc=False)],
             "View": [T("select", 0xE8B0, "Select", "Select text, comments and form fields"), T("hand", 0xE7C2, "Pan"), None,
                      B(0xE71F, "Zoom out", lambda: self.zoom(1 / 1.2), "Ctrl+-"),
                      B(0xE8A3, "Zoom in", lambda: self.zoom(1.2), "Ctrl++"),
@@ -510,6 +512,7 @@ class MainWindow(QMainWindow):
         v.setSpacing(0)
         v.addWidget(header)
         v.addWidget(self.strip)
+        v.addWidget(self._update_bar())
         v.addWidget(mid, 1)
         self.setCentralWidget(root)
 
@@ -534,7 +537,8 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
         for label, f in (("New blank PDF", self.new), ("Merge files…", self.merge), (None, None),
-                         ("Document properties…", self.properties), ("Clear recent files", self.clear_recent)):
+                         ("Document properties…", self.properties), ("Clear recent files", self.clear_recent),
+                         (None, None), ("About PDF Desk", self.about)):
             menu.addAction(label, f) if label else menu.addSeparator()
         self.b_menu.setMenu(menu)
         for key, f in (("F3", lambda: self.tab and self.tab.next_hit()), ("Ctrl+Shift+Z", self.redo),
@@ -543,6 +547,90 @@ class MainWindow(QMainWindow):
             a.setShortcut(QKeySequence(key))
             a.triggered.connect(lambda _=0, f=f: f())
             self.addAction(a)
+
+    def _update_bar(self):
+        self.update_bar = QWidget(objectName="update")
+        self.update_text = QLabel(objectName="heading")
+        news, go, later = QPushButton("What's new"), QPushButton("Update", objectName="primary"), QPushButton("Later")
+        news.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(self.release.page)))
+        go.clicked.connect(lambda: self.install_update())
+        later.clicked.connect(self.later)
+        lay = QHBoxLayout(self.update_bar)
+        lay.setContentsMargins(14, 6, 10, 6)
+        lay.addWidget(self.update_text)
+        lay.addStretch()
+        for b in (news, go, later):
+            lay.addWidget(b)
+        self.update_bar.hide()
+        self.release = self.checking = None
+        self.check_timer = QTimer(self, interval=200, timeout=self._check_step)
+        return self.update_bar
+
+    # ---- updates ---------------------------------------------------------
+    def auto_check(self):
+        """Look for a new version at most once a day, without disturbing anyone."""
+        try:
+            last = float(self.settings.value("update_last") or 0)
+        except ValueError:
+            last = 0
+        if self.settings.value("update_check", "true") == "true" and not 0 <= time.time() - last < update.DAY:
+            self.check_updates()
+
+    def check_updates(self, report=None):
+        """report(text) hears the outcome when the user asked for the check."""
+        if self.checking:
+            self.checking.cancel()
+        self.checking, self.report = update.Check(), report
+        self.check_timer.start()
+
+    def _check_step(self):
+        text = ""
+        try:
+            r = self.checking.poll()
+            if r is None:
+                return
+            if r[0]:
+                self.release = r[0]
+                self.update_text.setText(f"PDF Desk {r[0].version} is available")
+                self.update_bar.show()
+                text = f"Version {r[0].version} is available. Close this window and press Update."
+            else:
+                self.settings.setValue("update_last", str(time.time()))
+                text = "You have the latest version."
+        except PdfError as e:  # in the background, being offline is not worth a message
+            text = str(e)
+        self.check_timer.stop()
+        self.checking = None
+        if self.report:
+            self.report(text)
+
+    def later(self):
+        self.settings.setValue("update_last", str(time.time()))
+        self.update_bar.hide()
+
+    @guard
+    def install_update(self):
+        if not update.installed():  # run from source or an unpacked folder
+            return QDesktopServices.openUrl(QUrl(self.release.page))
+        path = self.run_job(update.Download(self.release), f"Downloading PDF Desk {self.release.version}…")
+        if not path:
+            return
+        reopen = [self.tabs.widget(i).doc for i in range(self.tabs.count())]
+        if not self.close():  # the user chose to keep working
+            return
+        self.settings.setValue("reopen", [d.path for d in reopen if d.path])
+        self.settings.sync()
+        try:
+            update.start_installer(path[0])
+        except OSError as e:
+            self.show()
+            raise PdfError("Windows did not allow the update to start.") from e
+
+    def reopen_files(self):
+        """Bring back the files that were open before an update."""
+        files = self.settings.value("reopen") or []
+        self.settings.remove("reopen")
+        self.receive([p for p in ([files] if isinstance(files, str) else files) if os.path.exists(p)])
 
     def _properties(self):
         self.props = QWidget(objectName="props")
@@ -869,6 +957,9 @@ class MainWindow(QMainWindow):
         loop, state = QEventLoop(self), {}
 
         def step():
+            if hasattr(job, "progress"):
+                dlg.setMaximum(100)
+                dlg.setValue(job.progress)
             try:
                 state["result"] = job.poll()
             except PdfError as e:
@@ -922,6 +1013,9 @@ class MainWindow(QMainWindow):
                 menu.addAction(os.path.basename(p).replace("&", "&&"), lambda p=p: self.open(p)).setToolTip(p)
         if menu.isEmpty():
             menu.addAction("No recent files").setEnabled(False)
+
+    def about(self):
+        AboutDialog(self).exec()
 
     def clear_recent(self):
         self.settings.remove("recent")

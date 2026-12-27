@@ -1,4 +1,4 @@
-"""Draws app.ico."""
+"""Draws app.ico and app.png."""
 import sys
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPolygonF
@@ -10,4 +10,4 @@ p.setBrush(QColor("white")); p.drawPolygon(QPolygonF([QPointF(*q) for q in ((70,
 p.setBrush(QColor("#b9c4a0")); p.drawPolygon(QPolygonF([QPointF(*q) for q in ((150, 44), (192, 86), (150, 86))]))
 p.setBrush(QColor("#1a2100"))
 for y, w in ((112, 88), (138, 88), (164, 52)): p.drawRoundedRect(QRectF(88, y, w, 11), 5, 5)
-p.end(); im.save("app.ico")
+p.end(); im.save("app.ico"); im.save("app.png")

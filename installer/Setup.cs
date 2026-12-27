@@ -1,6 +1,7 @@
 // Per-user installer and uninstaller for PDF Desk. No admin rights needed.
 // Built twice from this file: with the app inside (Setup) and with UNINSTALLER defined.
 //   PDF Desk Setup.exe [/quiet] [/nodesktop] [/dir="folder"]
+//   PDF Desk Setup.exe /update=<process id>   started by PDF Desk itself: wait for it to close, update, reopen it
 //   Uninstall.exe      [/quiet]
 using System;
 using System.Collections.Generic;
@@ -16,11 +17,10 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PDF Desk Setup")]
 [assembly: AssemblyProduct("PDF Desk")]
-[assembly: AssemblyVersion("1.2.1.0")]
 
 static class Program
 {
-    const string App = "PDF Desk", Version = "1.2.1", ProgId = "PDFDesk.Document";
+    const string App = "PDF Desk", ProgId = "PDFDesk.Document";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\PDF Desk";
     const string ExeClass = @"Software\Classes\Applications\PDF Desk.exe";
     const string Manifest = "installed-files.txt";
@@ -36,11 +36,13 @@ static class Program
     {
         bool quiet = false, noDesktop = false;
         string dir = null, remove = null;
+        int updating = 0;
         foreach (string a in args)
         {
             if (a == "/quiet") quiet = true;
             else if (a == "/nodesktop") noDesktop = true;
             else if (a.StartsWith("/dir=")) dir = Path.GetFullPath(a.Substring(5));
+            else if (a.StartsWith("/update=")) int.TryParse(a.Substring(8), out updating);
             else if (a.StartsWith("/remove=")) remove = Path.GetFullPath(a.Substring(8));
         }
         Application.EnableVisualStyles();
@@ -52,7 +54,7 @@ static class Program
             if (dir == null) dir = InstalledDir() ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", App);
             if (quiet) { Install(dir, !noDesktop, null); return 0; }
-            Application.Run(new SetupForm(dir));
+            Application.Run(new SetupForm(dir, updating));
             return SetupForm.Done ? 0 : 1;
 #endif
         }
@@ -64,13 +66,27 @@ static class Program
         }
     }
 
-    static string InstalledDir()
+    public static string InstalledDir()
     {
         using (RegistryKey k = Registry.CurrentUser.OpenSubKey(UninstallKey))
         {
             string d = k == null ? null : k.GetValue("InstallLocation") as string;
             return d != null && File.Exists(Path.Combine(d, Manifest)) ? d : null;
         }
+    }
+
+    public static bool HasDesktopIcon() { return File.Exists(desktop); }
+
+    public static void WaitFor(int process)
+    {
+        try { using (Process p = Process.GetProcessById(process)) p.WaitForExit(60000); }
+        catch (ArgumentException) { }  // already gone
+    }
+
+    public static void OpenApp(string dir)
+    {
+        string exe = Path.Combine(dir, App + ".exe");
+        Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = dir });
     }
 
     static void RequireClosed(string dir)
@@ -169,7 +185,8 @@ static class Program
         Set(@"Software\RegisteredApplications", App, cap);
         string un = "\"" + Path.Combine(dir, "Uninstall.exe") + "\"";
         Set(UninstallKey, "DisplayName", App);
-        Set(UninstallKey, "DisplayVersion", Version);
+        Set(UninstallKey, "DisplayVersion", Info.Version);
+        Set(UninstallKey, "Publisher", Info.Author);
         Set(UninstallKey, "DisplayIcon", exe);
         Set(UninstallKey, "InstallLocation", dir);
         Set(UninstallKey, "UninstallString", un);
@@ -227,55 +244,102 @@ static class Program
 class SetupForm : Form
 {
     public static bool Done;
-    Label title = new Label(), text = new Label();
+    static readonly Color Dark = Color.FromArgb(0x1d, 0x20, 0x24), Lime = Color.FromArgb(0xcc, 0xff, 0x00),
+        Grey = Color.FromArgb(0x5d, 0x67, 0x76);
+    Label title, text;
     CheckBox icon = new CheckBox();
     ProgressBar bar = new ProgressBar();
     Button ok = new Button(), cancel = new Button();
-    bool working;
+    bool working, update = Program.InstalledDir() != null;
 
-    public SetupForm(string dir)
+    static Image Picture(string name)
+    {
+        using (Stream s = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)) return new Bitmap(s);
+    }
+
+    static Label Put(Control parent, string s, int x, int y, int w, int h, string font, float size, Color color)
+    {
+        var l = new Label { Text = s, Font = new Font(font, size), ForeColor = color, UseMnemonic = false };
+        l.SetBounds(x, y, w, h);
+        parent.Controls.Add(l);
+        return l;
+    }
+
+    static void Put(Control parent, string picture, int x, int y, int size, string about)
+    {
+        var p = new PictureBox { Image = Picture(picture), SizeMode = PictureBoxSizeMode.Zoom, AccessibleName = about };
+        p.SetBounds(x, y, size, size);
+        parent.Controls.Add(p);
+    }
+
+    public SetupForm(string dir, int updating)
     {
         Text = "PDF Desk Setup";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         Font = new Font("Segoe UI", 9.5f);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(470, 240);
+        ClientSize = new Size(560, 430);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.White;
-        title.SetBounds(24, 20, 420, 34);
-        title.Font = new Font("Segoe UI Semibold", 15f);
-        title.Text = "Install PDF Desk";
-        text.SetBounds(24, 62, 420, 62);
-        text.Text = "PDF Desk will be installed for you only, in:\n" + dir;
-        icon.SetBounds(26, 130, 300, 26);
+
+        var head = new Panel { BackColor = Dark };
+        head.SetBounds(0, 0, 560, 104);
+        Controls.Add(head);
+        Put(head, "app.png", 24, 20, 64, "PDF Desk");
+        Put(head, "PDF Desk", 102, 20, 430, 36, "Segoe UI Semibold", 18f, Color.White);
+        Put(head, "Version " + Info.Version, 105, 60, 430, 22, "Segoe UI", 9.5f, Lime);
+
+        title = Put(this, update ? "Update PDF Desk" : "Install PDF Desk", 24, 122, 512, 28, "Segoe UI Semibold", 13f, Dark);
+        text = Put(this, "A light PDF viewer and editor. View, edit, comment, sign, merge, split, protect and convert PDFs. " +
+                   "Your files stay on this PC.\n\nIt will be " + (update ? "updated" : "installed for you only") + " in:\n" + dir,
+                   24, 154, 512, 104, "Segoe UI", 9.5f, Dark);
+        icon.SetBounds(26, 266, 400, 26);
         icon.Text = "Add a desktop shortcut";
         icon.Checked = true;
-        bar.SetBounds(26, 136, 418, 14);
+        bar.SetBounds(26, 272, 508, 14);
         bar.Visible = false;
-        ok.SetBounds(218, 188, 128, 32);
-        ok.Text = "Install";
-        cancel.SetBounds(354, 188, 90, 32);
+        ok.SetBounds(292, 312, 142, 34);
+        ok.Text = update ? "Update" : "Install";
+        ok.FlatStyle = FlatStyle.Flat;
+        ok.BackColor = Lime;
+        ok.ForeColor = Dark;
+        ok.FlatAppearance.BorderColor = Color.FromArgb(0x9c, 0xc4, 0x00);
+        cancel.SetBounds(444, 312, 90, 34);
         cancel.Text = "Cancel";
-        Controls.AddRange(new Control[] { title, text, icon, bar, ok, cancel });
+        Controls.AddRange(new Control[] { icon, bar, ok, cancel });
+
+        var line = new Panel { BackColor = Color.FromArgb(0xd5, 0xd9, 0xe0) };
+        line.SetBounds(0, 364, 560, 1);
+        Controls.Add(line);
+        Put(this, "logo.png", 24, 375, 44, "Logo of " + Info.Author);
+        Put(this, "Made by " + Info.Author, 78, 376, 450, 22, "Segoe UI Semibold", 10f, Dark);
+        Put(this, Info.Copyright, 78, 398, 450, 20, "Segoe UI", 8.5f, Grey);
+
         AcceptButton = ok;
         CancelButton = cancel;
+        ActiveControl = ok;
         cancel.Click += (s, e) => Close();
+        if (updating > 0) Shown += (s, e) => ok.PerformClick();
         ok.Click += (s, e) =>
         {
             if (Done) { Program.OpenDefaults(); Close(); return; }
             working = true;
             ok.Enabled = cancel.Enabled = icon.Visible = false;
             bar.Visible = true;
-            bool desk = icon.Checked;
+            bool desk = updating > 0 ? Program.HasDesktopIcon() : icon.Checked;
             var t = new Thread(() =>
             {
                 Exception error = null;
-                try { Program.Install(dir, desk, p => BeginInvoke((Action)(() => bar.Value = p))); }
+                try { if (updating > 0) Program.WaitFor(updating); Program.Install(dir, desk, p => BeginInvoke((Action)(() => bar.Value = p))); }
                 catch (Exception x) { error = x; }
-                BeginInvoke((Action)(() => Finish(error)));
+                BeginInvoke((Action)(() =>
+                {
+                    if (error == null && updating > 0) { working = false; Done = true; Program.OpenApp(dir); Close(); }
+                    else Finish(error);
+                }));
             });
             t.SetApartmentState(ApartmentState.STA);
             t.Start();
@@ -296,9 +360,9 @@ class SetupForm : Form
             return;
         }
         Done = true;
-        title.Text = "PDF Desk is installed";
-        text.Text = "To open all your PDFs with it, choose “Set as default”. Windows Settings opens; press " +
-                    "“Set default” at the top of the page.";
+        title.Text = update ? "PDF Desk is up to date" : "PDF Desk is installed";
+        text.Text = "Start it from the Start menu" + (icon.Checked ? " or the desktop" : "") + ".\n\nTo open all your PDFs with it, choose " +
+                    "“Set as default”. Windows Settings opens; press “Set default” at the top of the page.";
         ok.Text = "Set as default…";
         cancel.Text = "Close";
     }

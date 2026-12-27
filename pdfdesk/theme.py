@@ -28,6 +28,7 @@ def sheet(c):
     #header, #strip, #side, #props {{ background:{panel}; }}
     #header {{ border-bottom:1px solid {border}; }}
     #strip {{ border-bottom:1px solid {border}; }}
+    #update {{ background:{hover}; border-bottom:1px solid {border}; }}
     #props {{ border-left:1px solid {border}; }}
     #side {{ border-right:1px solid {border}; }}
     #header QToolButton, #strip QToolButton, QStatusBar QToolButton {{ border:0; border-radius:5px; padding:5px 8px; color:{text}; background:transparent; }}

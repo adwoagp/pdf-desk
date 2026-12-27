@@ -10,6 +10,10 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 
 from . import recent
 
+from . import AUTHOR, COPYRIGHT, __version__, update
+
+RESOURCES = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 def _buttons(dlg, ok_text):
     box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -91,6 +95,70 @@ class FormDialog(QDialog):
     def ask(cls, *args, **kw):
         d = cls(*args, **kw)
         return d.values() if d.exec() else None
+
+
+class AboutDialog(QDialog):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("About PDF Desk")
+
+        def picture(name, size, about):
+            w = QLabel()
+            w.setPixmap(QIcon(os.path.join(RESOURCES, name)).pixmap(QSize(size, size)))
+            w.setAccessibleName(about)
+            return w
+
+        def row(image, *labels):
+            r, col = QHBoxLayout(), QVBoxLayout()
+            col.addStretch()
+            for x in labels:
+                col.addWidget(x)
+            col.addStretch()
+            r.addWidget(image)
+            r.addSpacing(8)
+            r.addLayout(col, 1)
+            return r
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(24, 22, 24, 18)
+        lay.setSpacing(16)
+        lay.addLayout(row(picture("app.png", 64, "PDF Desk"), QLabel("PDF Desk", objectName="welcome"),
+                          QLabel(f"Version {__version__}", objectName="dim")))
+        info = QLabel("A light PDF viewer and editor for Windows. View, edit, comment, sign, merge, split, protect and convert "
+                      "PDFs. Your files stay on this PC.")
+        info.setWordWrap(True)
+        info.setMinimumWidth(400)
+        lay.addWidget(info)
+        lay.addLayout(row(picture("logo.png", 56, f"Logo of {AUTHOR}"), QLabel(f"Made by {AUTHOR}", objectName="heading"),
+                          QLabel(COPYRIGHT, objectName="dim")))
+        link = QLabel(f'Free software under the AGPL. <a href="{update.PROJECT}">Source code and licence</a><br>Built with MuPDF and Qt.')
+        link.setOpenExternalLinks(True)
+        lay.addWidget(link)
+        self.auto = QCheckBox("Check for updates automatically")
+        self.auto.setChecked(parent.settings.value("update_check", "true") == "true")
+        self.auto.toggled.connect(lambda on: parent.settings.setValue("update_check", "true" if on else "false"))
+        self.auto.setToolTip("Once a day, PDF Desk asks GitHub for the latest version number. Nothing about you or your files is sent.")
+        self.check, self.status = QPushButton("Check for updates"), QLabel("", objectName="dim")
+        self.status.setWordWrap(True)
+        self.check.setAutoDefault(False)
+
+        def report(text):
+            self.status.setText(text)
+            self.check.setEnabled(True)
+
+        def ask():
+            self.check.setEnabled(False)
+            self.status.setText("Checking…")
+            parent.check_updates(report)
+        self.check.clicked.connect(ask)
+        self.finished.connect(lambda _: setattr(parent, "report", None))
+        lay.addWidget(self.auto)
+        checks = QHBoxLayout()
+        checks.addWidget(self.check)
+        checks.addWidget(self.status, 1)
+        lay.addLayout(checks)
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.rejected.connect(self.reject)
+        lay.addWidget(close)
 
 
 class MergeDialog(QDialog):

@@ -84,3 +84,8 @@ def test_merge_dialog_thumbnails(win, dialogs, files, crashes, tmp_path, monkeyp
     d, v = add(win, 1); d.watermark("UNSAVED"); monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *k: ([a], ""))
     def ok(x): x.add(); x.accept()
     dialogs.respond = ok; win.merge(); assert win.tabs.count() == 2 and len(win.doc) == 3 and "UNSAVED" in win.doc.page(0).get_text() and not win.errors
+
+def test_about(win, crashes):
+    from pdfdesk import __version__; from pdfdesk.dialogs import AboutDialog; from PySide6.QtWidgets import QLabel
+    a = AboutDialog(win); labels = a.findChildren(QLabel); text = " ".join(x.text() for x in labels); assert "Made by Genta Prekazi" in text and __version__ in text
+    assert sum(not x.pixmap().isNull() for x in labels) == 2 and win.b_menu.menu().actions()[-1].text() == "About PDF Desk"

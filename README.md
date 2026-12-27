@@ -1,5 +1,9 @@
 # PDF Desk
 
+<img src="logo.png" width="72" alt="GP logo">
+
+Made by Genta Prekazi
+
 A light PDF viewer and editor for Windows. Everything stays on your PC.
 
 - View, search, print, dark mode; every double-clicked PDF opens as a tab in one window
@@ -10,12 +14,14 @@ A light PDF viewer and editor for Windows. Everything stays on your PC.
 - Convert PDFs to Word, Excel, PowerPoint, images and text; recognise text in scans
 - Permanent redaction, passwords, smaller files, export to images or text
 
-Run `PDF Desk Setup.exe` to install (no admin rights needed), or build it as shown below.
+**[Download the latest version](https://github.com/adwoagp/pdf-desk/releases/latest)** and run it. No admin rights needed.
+PDF Desk checks once a day for a new version and can install it for you. You can turn this off under File > About.
 
 ## Build from source
 ```
 pip install -r requirements.txt
 python make_icon.py
+python make_logo.py
 python build.py
 python build_installer.py
 python -m pytest -n 4
@@ -25,5 +31,6 @@ Use a short folder path: Windows path limits can break the install.
 Office conversions use Microsoft Office on the same PC, or LibreOffice for creating PDFs. Text recognition uses the
 languages installed in Windows. Nothing is uploaded.
 
-Uses MuPDF (PyMuPDF) under the AGPL and Qt under the LGPL. If you give the app to others, the AGPL requires you to
-share its source code or to buy a MuPDF licence.
+## Licence
+Copyright (C) 2026 Genta Prekazi. Free software under the [GNU Affero General Public License v3](LICENSE), without any
+warranty. It uses MuPDF through PyMuPDF (AGPL) and Qt through PySide6 (LGPL).

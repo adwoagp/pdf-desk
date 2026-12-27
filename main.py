@@ -58,6 +58,8 @@ def main():
     win = MainWindow(QSettings(APP, APP + single.PROFILE))
     win.show()
     win.receive(paths)
+    win.reopen_files()
+    win.auto_check()
     single.listen(win, win.receive)
     return app.exec()
 

@@ -1,6 +1,6 @@
 # PDF Desk: design and plan
 
-**Intent:** one light Windows app, for its owner's own use, that views and edits PDFs and does the everyday
+**Intent:** one light Windows app that views and edits PDFs and does the everyday
 Acrobat-style jobs offline. Approved 2026-12-27.
 
 ## Scope
@@ -14,7 +14,7 @@ Acrobat-style jobs offline. Approved 2026-12-27.
 **Not in version 1:** certificate signatures, Word-style reflow across a document.
 
 ## Approaches
-1. **Python + Qt + MuPDF (chosen):** strongest free PDF editing; roughly 100-200 MB. AGPL, fine for personal use.
+1. **Python + Qt + MuPDF (chosen):** strongest free PDF editing; roughly 100-200 MB. AGPL, so the source is public.
 2. PDFium-based: permissive licence, weaker text editing.
 3. Web shell (Electron/WebView + pdf.js): good viewing, poor content editing, heavier.
 
@@ -28,6 +28,7 @@ Acrobat-style jobs offline. Approved 2026-12-27.
 | `pdfdesk/window.py` | Main window, tool tabs, side panels, dialogs. |
 | `pdfdesk/convert.py` | Jobs that run Office, LibreOffice or Windows OCR outside the app. |
 | `pdfdesk/sheets.py` | Table detection, CSV and a small .xlsx writer. |
+| `pdfdesk/update.py` | Finds and downloads new releases, checks their SHA-256, starts the installer. |
 | `pdfdesk/recent.py` | Start screen thumbnails of recent files. |
 | `pdfdesk/single.py` | One window per user: later launches send their files to it. |
 | `installer/` | Per-user installer and uninstaller (C#). |
